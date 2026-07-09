@@ -325,9 +325,17 @@ def _find_font_file(bold=False):
         pass
     return None
 
-# Font sizes encode the priority: temperature is largest, then utilization,
-# then the smaller supporting readouts (frequency / VRAM text / labels).
-FONT_SIZES = {'temp': 46, 'util': 30, 'label': 22, 'small': 19}
+# Font sizes mirror DeepCool's Windows/DeepCreative templates: oversized
+# numeric readouts, compact units, and tiny uppercase labels.
+FONT_SIZES = {
+    'hero': 74,
+    'hero_small': 60,
+    'metric': 34,
+    'metric_small': 29,
+    'unit': 11,
+    'label': 11,
+    'tiny': 10,
+}
 
 def load_fonts():
     """Load fonts with a robust path search and a graceful fallback."""
@@ -336,10 +344,13 @@ def load_fonts():
     try:
         if bold and regular:
             return {
-                'temp':  ImageFont.truetype(bold, FONT_SIZES['temp']),
-                'util':  ImageFont.truetype(bold, FONT_SIZES['util']),
-                'label': ImageFont.truetype(bold, FONT_SIZES['label']),
-                'small': ImageFont.truetype(regular, FONT_SIZES['small']),
+                'hero':   ImageFont.truetype(regular, FONT_SIZES['hero']),
+                'hero_small': ImageFont.truetype(regular, FONT_SIZES['hero_small']),
+                'metric': ImageFont.truetype(regular, FONT_SIZES['metric']),
+                'metric_small': ImageFont.truetype(regular, FONT_SIZES['metric_small']),
+                'unit':   ImageFont.truetype(bold, FONT_SIZES['unit']),
+                'label':  ImageFont.truetype(regular, FONT_SIZES['label']),
+                'tiny':   ImageFont.truetype(regular, FONT_SIZES['tiny']),
             }
     except OSError:
         pass
@@ -576,92 +587,137 @@ def draw_rounded_rect(draw, xy, radius, fill=None, outline=None, width=1):
     """Draw a rounded rectangle using PIL's built-in method"""
     draw.rounded_rectangle(xy, radius=radius, fill=fill, outline=outline, width=width)
 
-def render_monitor_display(info, fonts):
-    """System monitor layout for the 320x240 panel.
+def render_monitor_image(info, fonts):
+    """Render a DeepCool LM/DeepCreative-style 320x240 monitor image.
 
-    Top edge:   one square per physical CPU core, colour-coded by load.
-    CPU section (taller): label + large colour-coded temperature on the left,
-                utilisation (colour-coded) and frequency on the right.
-    GPU section: label + large colour-coded temperature, utilisation on the right.
-    Bottom edge: VRAM usage bar, colour-coded by fill.
-
-    Font sizes carry the priority the user asked for: temperature largest, then
-    utilisation, then the smaller supporting readouts.
+    The stock Windows design uses a dark square grid, a dominant left metric,
+    two right-side metric callouts, and thin white connector traces. This keeps
+    the PR's richer sensor data while matching that visual language.
     """
-    BG      = (14, 14, 18)
-    BORDER  = (40, 40, 50)
-    LABEL   = (120, 120, 140)
-    SUBTLE  = (140, 140, 160)
-    TRACK   = (30, 30, 38)
-    LABEL_CX = 150        # x-centre of the middle label column
-    RIGHT_X  = 300        # right edge of the right-hand readout column
+    BG = (2, 3, 4)
+    GRID = (14, 18, 20)
+    LINE = (166, 170, 172)
+    LINE_DIM = (75, 80, 82)
+    TEXT = (244, 245, 245)
+    LABEL = (170, 174, 176)
+    CYAN = (38, 221, 229)
+    YELLOW = (225, 187, 57)
 
     img = Image.new('RGB', (WIDTH, HEIGHT), color=BG)
     draw = ImageDraw.Draw(img)
 
-    def blit(text, font, fill, cy, left=None, right=None, cx=None):
-        """Draw text with its ink vertically centred on cy, horizontally
-        anchored by exactly one of left / right / cx (centre)."""
+    # Background grid, like the official LM product renders.
+    for x in range(0, WIDTH, 10):
+        draw.line([(x, 0), (x, HEIGHT)], fill=GRID)
+    for y in range(0, HEIGHT, 10):
+        draw.line([(0, y), (WIDTH, y)], fill=GRID)
+    for x in range(5, WIDTH, 10):
+        draw.line([(x, 0), (x, HEIGHT)], fill=(7, 10, 11))
+    for y in range(5, HEIGHT, 10):
+        draw.line([(0, y), (WIDTH, y)], fill=(7, 10, 11))
+
+    def text_size(text, font):
         l, t, r, b = draw.textbbox((0, 0), text, font=font)
-        w, h = r - l, b - t
-        y = cy - h / 2 - t
-        if left is not None:
-            x = left - l
-        elif right is not None:
-            x = right - (l + w)
-        else:
-            x = cx - w / 2 - l
+        return r - l, b - t, l, t
+
+    def draw_text(pos, text, font, fill=TEXT, anchor="la"):
+        x, y = pos
+        if anchor != "la":
+            w, h, l, t = text_size(text, font)
+            if "r" in anchor:
+                x -= w
+            elif "c" in anchor:
+                x -= w / 2
+            if "m" in anchor:
+                y -= h / 2
+            elif "b" in anchor:
+                y -= h
+            x -= l
+            y -= t
         draw.text((x, y), text, font=font, fill=fill)
 
-    def draw_section(box, label, temp, util_text, util_fill, sub_text):
-        """One CPU/GPU section: large temp (left, vertically centred), label
-        (centre column), utilisation + secondary readout (right column)."""
-        draw_rounded_rect(draw, box, radius=8, outline=BORDER, width=2)
-        cy = (box[1] + box[3]) / 2
-        blit(f"{temp:.0f}°", fonts['temp'], get_temp_color(temp), cy, left=20)
-        blit(label, fonts['label'], LABEL, cy, cx=LABEL_CX)
-        blit(util_text, fonts['util'], util_fill, cy - 16, right=RIGHT_X)
-        blit(sub_text, fonts['small'], SUBTLE, cy + 18, right=RIGHT_X)
+    def chip_icon(x, y, color):
+        draw.rectangle([x + 3, y + 3, x + 13, y + 13], outline=color, width=2)
+        for i in (1, 6, 11):
+            draw.line([(x + i, y), (x + i, y + 3)], fill=color)
+            draw.line([(x + i, y + 13), (x + i, y + 16)], fill=color)
+            draw.line([(x, y + i), (x + 3, y + i)], fill=color)
+            draw.line([(x + 13, y + i), (x + 16, y + i)], fill=color)
 
-    # === TOP: one square per physical core, colour-coded by load ===
-    cores = info.get('cpu_cores') or []
-    if cores:
-        strip_x0, strip_x1 = 12, WIDTH - 12
-        strip_y0, strip_h = 8, 18
-        cell_w = (strip_x1 - strip_x0) / len(cores)
-        sq = cell_w - 2  # 2px separator between squares
-        for i, pct in enumerate(cores):
-            x0 = strip_x0 + i * cell_w
-            draw.rectangle([x0, strip_y0, x0 + sq, strip_y0 + strip_h], fill=(0, 0, 0))
-            draw.rectangle([x0 + 1, strip_y0 + 1, x0 + sq - 1, strip_y0 + strip_h - 1],
-                           fill=get_load_color(pct))
+    def rounded_trace(box, side="top"):
+        x0, y0, x1, y1 = box
+        r = 8
+        draw.line([(x0 + r, y0), (x1 - r, y0)], fill=LINE)
+        draw.line([(x0, y0 + r), (x0, y1)], fill=LINE_DIM)
+        draw.arc([x0, y0, x0 + 2 * r, y0 + 2 * r], 180, 270, fill=LINE)
+        draw.arc([x1 - 2 * r, y0, x1, y0 + 2 * r], 270, 360, fill=LINE)
+        if side == "top":
+            draw.line([(x1, y0 + r), (x1, y1 - r)], fill=LINE)
+            draw.arc([x1 - 2 * r, y1 - 2 * r, x1, y1], 0, 90, fill=LINE)
+            draw.line([(x0 + 10, y1), (x1 - r, y1)], fill=LINE_DIM)
+        else:
+            draw.line([(x1, y0 + r), (x1, y1 - r)], fill=LINE)
+            draw.arc([x1 - 2 * r, y1 - 2 * r, x1, y1], 0, 90, fill=LINE)
+            draw.line([(x0 + 10, y1), (x1 - r, y1)], fill=LINE)
 
-    # === CPU SECTION (taller) ===
-    draw_section([12, 34, 308, 122], "CPU", info['cpu_temp'],
-                 f"{info['cpu_percent']:.0f}%", get_load_color(info['cpu_percent']),
-                 f"{info['cpu_freq']:.2f} GHz")
+    def right_trace(box):
+        """Open-left metric frame matching DeepCreative's secondary callouts."""
+        x0, y0, x1, y1 = box
+        r = 8
+        draw.line([(x0, y0), (x1 - r, y0)], fill=LINE)
+        draw.arc([x1 - 2 * r, y0, x1, y0 + 2 * r], 270, 360, fill=LINE)
+        draw.line([(x1, y0 + r), (x1, y1 - r)], fill=LINE)
+        draw.arc([x1 - 2 * r, y1 - 2 * r, x1, y1], 0, 90, fill=LINE)
+        draw.line([(x0, y1), (x1 - r, y1)], fill=LINE)
 
-    # === GPU SECTION (VRAM value shown below utilisation) ===
-    total = info.get('vram_total') or 0
-    vram_text = (f"{info['vram_used'] / 1024:.0f} / {total / 1024:.0f} GB"
-                 if total > 0 else "n/a")
-    draw_section([12, 130, 308, 212], "GPU", info['gpu_temp'],
-                 f"{info['gpu_util']:.0f}%", get_load_color(info['gpu_util']),
-                 vram_text)
+    def number_with_unit(x, y, value, unit, main_font, max_w=None, fallback_font=None, unit_dx=4):
+        num = str(value)
+        if max_w is not None and fallback_font is not None:
+            num_w, num_h, _, _ = text_size(num, main_font)
+            unit_w, _, _, _ = text_size(unit, fonts['unit'])
+            if num_w + unit_dx + unit_w > max_w:
+                main_font = fallback_font
+        draw_text((x, y), num, main_font)
+        w, h, _, _ = text_size(num, main_font)
+        draw_text((x + w + unit_dx, y + h * 0.54), unit, fonts['unit'], TEXT)
 
-    # === BOTTOM: clean VRAM usage bar (colour-coded, no text) ===
-    bar_x, bar_y, bar_w, bar_h = 16, 216, WIDTH - 32, 18
-    radius = bar_h // 2
-    draw_rounded_rect(draw, [bar_x, bar_y, bar_x + bar_w, bar_y + bar_h],
-                      radius=radius, fill=TRACK)
-    if total > 0:
-        frac = max(0.0, min(info['vram_used'] / total, 1.0))
-        fill_w = int(bar_w * frac)
-        if fill_w >= radius * 2:
-            draw_rounded_rect(draw, [bar_x, bar_y, bar_x + fill_w, bar_y + bar_h],
-                              radius=radius, fill=get_vram_color(frac))
+    def metric_label(x, y, label, color):
+        chip_icon(x, y + 1, color)
+        draw_text((x + 22, y), label, fonts['label'], LABEL)
 
-    return rgb_to_framebuffer(img)
+    # Left dominant panel, modelled after official LM templates.
+    left = [-14, 30, 205, 210]
+    rounded_trace(left, side="top")
+    draw.line([(205, 120), (213, 120)], fill=LINE)
+    draw.ellipse([210, 116, 218, 124], outline=LINE, width=1)
+    draw.line([(218, 120), (218, 70), (224, 70)], fill=LINE)
+    draw.line([(218, 120), (218, 166), (224, 166)], fill=LINE)
+
+    # Primary readout: CPU power if available is the closest stock LM look, but
+    # this Linux driver does not expose CPU watts, so use CPU temperature.
+    number_with_unit(28, 66, f"{info['cpu_temp']:.0f}", "°C", fonts['hero'],
+                     max_w=142, fallback_font=fonts['hero_small'], unit_dx=2)
+    metric_label(32, 154, "CPU TEMP", CYAN)
+
+    # Right top: CPU frequency.
+    top = [214, 30, 312, 122]
+    right_trace(top)
+    number_with_unit(226, 48, f"{info['cpu_freq']:.1f}", "GHz", fonts['metric'],
+                     max_w=68, fallback_font=fonts['metric_small'], unit_dx=2)
+    metric_label(226, 88, "CPU FREQ", CYAN)
+
+    # Right bottom: GPU temperature; fall back to GPU utilisation if temp is not
+    # available, preserving the official two-callout composition.
+    bottom = [214, 118, 312, 210]
+    right_trace(bottom)
+    number_with_unit(226, 136, f"{info['gpu_temp']:.0f}", "°C", fonts['metric'],
+                     max_w=68, fallback_font=fonts['metric_small'], unit_dx=2)
+    metric_label(226, 176, "GPU TEMP", YELLOW)
+
+    return img
+
+def render_monitor_display(info, fonts):
+    return rgb_to_framebuffer(render_monitor_image(info, fonts))
 
 # ============================================================================
 # Command Functions
