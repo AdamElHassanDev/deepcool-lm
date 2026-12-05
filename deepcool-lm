@@ -15,6 +15,7 @@ import os
 import subprocess
 import threading
 import glob
+import collections
 import math
 from PIL import Image, ImageDraw, ImageFont, ImageMath
 
@@ -52,95 +53,129 @@ def fit_image(img, fit='fill', background=(0, 0, 0)):
     return out
 
 
+MAX_SLIDES = 100
+
+
 class DisplayState:
-    """What the panel should show, shared between the render loop, the video
-    player and the IPC server. Persisted so the service resumes after reboot."""
+    """What the panel should show, shared between the render loop, the
+    players and the IPC server. Persisted so the service resumes after reboot.
+
+    Modes: 'monitor' (stats), 'slides' (one or more images), 'video', 'solid'.
+    """
 
     def __init__(self, layout='usage', extra_watts=0.0, power_max=750.0):
         self.lock = threading.Lock()
         self.changed = threading.Event()
-        self.mode = 'monitor'          # 'monitor' | 'image' | 'solid' | 'video'
-        self.data = None               # RGB565 framebuffer for image/solid
-        self.image_data = None         # last image shown, kept for resuming
-        self.layout = layout
+        self.mode = 'monitor'
+        self.data = None                # RGB565 framebuffer for solid
+        self.layout = layout            # 'usage' (widget dashboard) | 'classic'
+        self.widgets = None             # custom dashboard widgets; None = default
         self.extra_watts = extra_watts
         self.power_max = power_max
         self.color = (0, 0, 0)
-        self.image_name = None
-        self.image_fit = 'fill'
-        self.video = None              # {'path', 'fit', 'fps', 'uid'}
+        self.slides = []                # RGB565 frames
+        self.slide_names = []
+        self.slide_interval = 5.0
+        self.slide_transition = 'fade'
+        self.slide_fit = 'fill'
+        self.slides_rev = 0             # bumps whenever the slides change
+        self.video = None               # {'path','fit','fps','start','end','uid'}
         self.error = None
-        self.last_frame = None         # last RGB565 frame sent, for previews
-        self.brightness_steps = 0
+        self.last_frame = None          # last RGB565 frame sent, for previews
+        self.last_info = None           # last sensor readings, for the app
 
     # -- persistence -------------------------------------------------------
-    def _state_file(self):
-        return os.path.join(STATE_DIR, 'state.json')
+    def _path(self, name):
+        return os.path.join(STATE_DIR, name)
 
     def load(self):
         try:
-            with open(self._state_file()) as f:
+            with open(self._path('state.json')) as f:
                 saved = json.load(f)
         except (OSError, ValueError):
             return
-        self.layout = saved.get('layout', self.layout) if saved.get('layout') in LAYOUTS else self.layout
-        self.extra_watts = float(saved.get('extra_watts', self.extra_watts))
-        self.power_max = float(saved.get('power_max', self.power_max))
-        self.color = tuple(saved.get('color', self.color))
-        self.image_name = saved.get('image_name')
-        self.image_fit = saved.get('image_fit', 'fill')
-        self.video = saved.get('video')
-        mode = saved.get('mode', 'monitor')
         try:
-            with open(os.path.join(STATE_DIR, 'image.rgb565'), 'rb') as f:
-                data = f.read()
-            if len(data) == FRAME_BYTES:
-                self.image_data = data
-        except OSError:
-            pass
-        if mode == 'image' and self.image_data:
-            self.mode, self.data = 'image', self.image_data
-        elif mode == 'solid':
-            self.mode = 'solid'
-            self.data = rgb_to_framebuffer(Image.new('RGB', (WIDTH, HEIGHT), self.color))
-        elif mode == 'video' and self.video:
-            self.mode = 'video'
+            if saved.get('layout') in LAYOUTS:
+                self.layout = saved['layout']
+            self.widgets = validate_widgets(saved.get('widgets'))
+            self.extra_watts = float(saved.get('extra_watts', self.extra_watts))
+            self.power_max = float(saved.get('power_max', self.power_max))
+            self.color = tuple(int(c) for c in saved.get('color', self.color))[:3]
+            self.slide_names = list(saved.get('slide_names', []))
+            self.slide_interval = float(saved.get('slide_interval', 5.0))
+            self.slide_transition = saved.get('slide_transition', 'fade')
+            self.slide_fit = saved.get('slide_fit', 'fill')
+            self.video = saved.get('video')
+            try:
+                with open(self._path('slides.rgb565'), 'rb') as f:
+                    blob = f.read()
+                if blob and len(blob) % FRAME_BYTES == 0:
+                    self.slides = [blob[i:i + FRAME_BYTES]
+                                   for i in range(0, len(blob), FRAME_BYTES)][:MAX_SLIDES]
+            except OSError:
+                pass
+            mode = saved.get('mode', 'monitor')
+            if mode == 'slides' and self.slides:
+                self.mode = 'slides'
+            elif mode == 'solid':
+                self.mode = 'solid'
+                self.data = rgb_to_framebuffer(Image.new('RGB', (WIDTH, HEIGHT), self.color))
+            elif mode == 'video' and self.video:
+                self.mode = 'video'
+        except (TypeError, ValueError) as e:
+            print(f"Ignoring invalid saved state: {e}", file=sys.stderr)
 
-    def save(self):
+    def save(self, slides_changed=False):
         """Write state to disk; silently skipped when STATE_DIR isn't writable."""
         try:
             os.makedirs(STATE_DIR, exist_ok=True)
-            if self.mode == 'image' and self.data:
-                with open(os.path.join(STATE_DIR, 'image.rgb565'), 'wb') as f:
-                    f.write(self.data)
-                os.chmod(os.path.join(STATE_DIR, 'image.rgb565'), 0o600)
-            tmp = self._state_file() + '.tmp'
+            if slides_changed:
+                tmp = self._path('slides.rgb565.tmp')
+                with open(tmp, 'wb') as f:
+                    f.write(b''.join(self.slides))
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, self._path('slides.rgb565'))
+            tmp = self._path('state.json.tmp')
             with open(tmp, 'w') as f:
                 json.dump({
-                    'mode': self.mode, 'layout': self.layout,
+                    'mode': self.mode, 'layout': self.layout, 'widgets': self.widgets,
                     'extra_watts': self.extra_watts, 'power_max': self.power_max,
-                    'color': list(self.color), 'image_name': self.image_name,
-                    'image_fit': self.image_fit, 'video': self.video,
+                    'color': list(self.color), 'slide_names': self.slide_names,
+                    'slide_interval': self.slide_interval,
+                    'slide_transition': self.slide_transition, 'slide_fit': self.slide_fit,
+                    'video': self.video,
                 }, f, indent=2)
-            os.replace(tmp, self._state_file())
+            os.replace(tmp, self._path('state.json'))
         except OSError:
             pass
 
     # -- mutations (each wakes the render loop) ---------------------------
-    def _set(self, **kw):
+    def _set(self, slides_changed=False, clear_error=True, **kw):
         with self.lock:
             for k, v in kw.items():
                 setattr(self, k, v)
-            self.error = kw.get('error')
-            self.save()
+            if clear_error:
+                self.error = None
+            if slides_changed:
+                self.slides_rev += 1
+            self.save(slides_changed)
         self.changed.set()
 
     def set_monitor_mode(self):
         self._set(mode='monitor', data=None)
 
-    def set_image_mode(self, framebuffer, name=None, fit='fill'):
-        self._set(mode='image', data=framebuffer, image_data=framebuffer,
-                  image_name=name, image_fit=fit)
+    def set_slides(self, frames, names, interval, transition, fit):
+        self._set(slides_changed=True, mode='slides', data=None, slides=frames,
+                  slide_names=names, slide_interval=interval,
+                  slide_transition=transition, slide_fit=fit)
+
+    def set_slide_options(self, interval=None, transition=None):
+        kw = {}
+        if interval is not None:
+            kw['slide_interval'] = interval
+        if transition is not None:
+            kw['slide_transition'] = transition
+        self._set(slides_changed=True, clear_error=False, **kw)
 
     def set_solid_mode(self, framebuffer, color=(0, 0, 0)):
         self._set(mode='solid', data=framebuffer, color=tuple(color))
@@ -148,19 +183,17 @@ class DisplayState:
     def set_video_mode(self, video):
         self._set(mode='video', data=None, video=video)
 
-    def set_layout(self, layout=None, extra_watts=None, power_max=None):
+    def set_layout(self, layout=None, extra_watts=None, power_max=None, widgets=False):
         kw = {}
         if layout is not None:
             kw['layout'] = layout
         if extra_watts is not None:
             kw['extra_watts'] = float(extra_watts)
         if power_max is not None:
-            kw['power_max'] = float(power_max)
-        with self.lock:
-            for k, v in kw.items():
-                setattr(self, k, v)
-            self.save()
-        self.changed.set()
+            kw['power_max'] = max(1.0, float(power_max))
+        if widgets is not False:
+            kw['widgets'] = widgets
+        self._set(clear_error=False, **kw)
 
     def fail(self, message):
         """Fall back to the monitor and remember why (shown by `status`)."""
@@ -177,20 +210,24 @@ class DisplayState:
         with self.lock:
             return {
                 'mode': self.mode, 'layout': self.layout,
+                'widgets': self.widgets if self.widgets is not None else DEFAULT_WIDGETS,
                 'extra_watts': self.extra_watts, 'power_max': self.power_max,
-                'color': list(self.color), 'image_name': self.image_name,
-                'image_fit': self.image_fit, 'video': self.video,
-                'has_image': self.image_data is not None,
-                'error': self.error,
+                'color': list(self.color),
+                'slides': {'count': len(self.slides), 'names': self.slide_names,
+                           'interval': self.slide_interval,
+                           'transition': self.slide_transition, 'fit': self.slide_fit},
+                'video': self.video, 'error': self.error, 'info': self.last_info,
             }
 
 
 class VideoPlayer:
-    """Streams a video file to the panel by piping it through ffmpeg.
+    """Streams a (optionally trimmed) video file to the panel through ffmpeg.
 
-    ffmpeg runs as the user who asked for the video (never as root), loops the
-    file forever and is throttled by the pipe; frames are paced here.
+    ffmpeg runs as the user who asked for the video, never as root. Clips that
+    fit in MEMORY_CAP are decoded once and then looped from memory, which keeps
+    the loop seamless; longer clips are re-decoded on every pass.
     """
+    MEMORY_CAP = 96 * 1024 * 1024
 
     def __init__(self, device, display_state):
         self.device = device
@@ -224,7 +261,11 @@ class VideoPlayer:
     @staticmethod
     def _drop_privileges(uid):
         """subprocess kwargs that run the child as `uid` with its groups."""
-        if uid is None or os.geteuid() != 0 or uid == 0:
+        if os.geteuid() != 0:
+            return {}
+        if uid is None:
+            raise PermissionError("cannot identify the requesting user; refusing to run ffmpeg as root")
+        if uid == 0:
             return {}
         import pwd
         try:
@@ -235,7 +276,8 @@ class VideoPlayer:
         except KeyError:
             return {'user': uid, 'group': uid, 'extra_groups': []}
 
-    def _run(self, video, stop):
+    @staticmethod
+    def ffmpeg_command(video):
         fps = max(1, min(30, int(video.get('fps', 15))))
         if video.get('fit') == 'fit':
             vf = (f"fps={fps},scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,"
@@ -243,18 +285,29 @@ class VideoPlayer:
         else:
             vf = (f"fps={fps},scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
                   f"crop={WIDTH}:{HEIGHT}")
-        cmd = ['ffmpeg', '-nostdin', '-loglevel', 'error', '-stream_loop', '-1',
-               '-i', video['path'], '-an', '-vf', vf,
-               '-pix_fmt', 'rgb565le', '-f', 'rawvideo', 'pipe:1']
-        try:
-            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                         **self._drop_privileges(video.get('uid')))
-        except (OSError, ValueError) as e:
-            self.state.fail(f"Could not start ffmpeg: {e}")
-            return
-        proc = self.proc
-        interval = 1.0 / fps
-        next_at = time.monotonic()
+        cmd = ['ffmpeg', '-nostdin', '-loglevel', 'error']
+        start, end = video.get('start'), video.get('end')
+        if start:
+            cmd += ['-ss', f"{float(start):.3f}"]
+        if end:
+            cmd += ['-to', f"{float(end):.3f}"]
+        cmd += ['-i', video['path'], '-an', '-vf', vf,
+                '-pix_fmt', 'rgb565le', '-f', 'rawvideo', 'pipe:1']
+        return cmd
+
+    def _decode_pass(self, video, stop, on_frame):
+        """Run ffmpeg once over the clip, calling on_frame for each frame.
+        Returns (frames, error_text)."""
+        errors = collections.deque(maxlen=5)
+        self.proc = proc = subprocess.Popen(self.ffmpeg_command(video), stdout=subprocess.PIPE,
+                                            stderr=subprocess.PIPE,
+                                            **self._drop_privileges(video.get('uid')))
+
+        def drain():  # keep stderr flowing so a chatty decoder can't block us
+            for line in proc.stderr:
+                errors.append(line.decode('utf-8', 'replace').strip())
+        drainer = threading.Thread(target=drain, daemon=True)
+        drainer.start()
         frames = 0
         try:
             while not stop.is_set():
@@ -266,28 +319,132 @@ class VideoPlayer:
                     buf += chunk
                 if len(buf) < FRAME_BYTES:
                     break
-                frame = bytes(buf)
-                self.device.send_frame(frame)
-                self.state.last_frame = frame
                 frames += 1
-                next_at += interval
-                delay = next_at - time.monotonic()
-                if delay > 0:
-                    stop.wait(delay)
-                elif delay < -1.0:
-                    next_at = time.monotonic()
+                on_frame(bytes(buf))
         finally:
             if proc.poll() is None:
                 proc.kill()
             proc.wait()
-            if not stop.is_set():
-                err = proc.stderr.read().decode('utf-8', 'replace').strip().splitlines()
-                reason = err[-1] if err else "video ended unexpectedly"
-                if frames == 0:
-                    reason = f"Could not play {os.path.basename(video['path'])}: {reason}"
-                self.state.fail(reason)
-            proc.stderr.close()
+            drainer.join(timeout=1)
             proc.stdout.close()
+        return frames, (errors[-1] if errors else None)
+
+    def _run(self, video, stop):
+        fps = max(1, min(30, int(video.get('fps', 15))))
+        interval = 1.0 / fps
+        clock = {'next': time.monotonic()}
+        buffered = []
+        overflow = [False]
+
+        def show(frame):
+            self.device.send_frame(frame)
+            self.state.last_frame = frame
+            clock['next'] += interval
+            delay = clock['next'] - time.monotonic()
+            if delay > 0:
+                stop.wait(delay)
+            elif delay < -1.0:
+                clock['next'] = time.monotonic()
+
+        def first_pass_frame(frame):
+            if not overflow[0]:
+                if (len(buffered) + 1) * FRAME_BYTES <= self.MEMORY_CAP:
+                    buffered.append(frame)
+                else:
+                    overflow[0] = True
+                    buffered.clear()
+            show(frame)
+
+        name = os.path.basename(video['path'])
+        try:
+            frames, err = self._decode_pass(video, stop, first_pass_frame)
+            if stop.is_set():
+                return
+            if frames == 0:
+                self.state.fail(f"Could not play {name}: {err or 'no frames decoded'}")
+                return
+            if not overflow[0]:
+                while not stop.is_set():          # seamless in-memory loop
+                    for frame in buffered:
+                        if stop.is_set():
+                            break
+                        show(frame)
+                return
+            while not stop.is_set():              # long clip: decode each pass
+                frames, err = self._decode_pass(video, stop, show)
+                if frames == 0 and not stop.is_set():
+                    self.state.fail(f"Could not play {name}: {err or 'no frames decoded'}")
+                    return
+        except (OSError, ValueError, PermissionError) as e:
+            self.state.fail(f"Could not play {name}: {e}")
+
+
+class SlideshowPlayer:
+    """Cycles through pre-rendered RGB565 slides with an optional crossfade.
+    A single slide is simply re-sent periodically so the panel keeps it."""
+    FADE_FRAMES = 10
+    FADE_SECONDS = 0.6
+
+    def __init__(self, device, display_state):
+        self.device = device
+        self.state = display_state
+        self.thread = None
+        self.stop_event = threading.Event()
+        self.current = None
+
+    def ensure(self, key, slides, interval, transition):
+        if self.thread and self.thread.is_alive() and self.current == key:
+            return
+        self.stop()
+        self.current = key
+        self.stop_event = threading.Event()
+        self.thread = threading.Thread(target=self._run,
+                                       args=(list(slides), interval, transition, self.stop_event),
+                                       daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+        if self.thread and self.thread is not threading.current_thread():
+            self.thread.join(timeout=2)
+        self.thread = None
+        self.current = None
+
+    def _send(self, frame):
+        self.device.send_frame(frame)
+        self.state.last_frame = frame
+
+    def _run(self, slides, interval, transition, stop):
+        if not slides:
+            return
+        idx = 0
+        self._send(slides[0])
+        while not stop.is_set():
+            if len(slides) == 1:
+                stop.wait(2.0)
+                if not stop.is_set():
+                    self._send(slides[0])
+                continue
+            # Hold the slide, resending every 2 s so the panel never times out.
+            hold_until = time.monotonic() + max(0.5, interval)
+            while not stop.is_set() and time.monotonic() < hold_until:
+                stop.wait(min(2.0, hold_until - time.monotonic()))
+                if time.monotonic() < hold_until and not stop.is_set():
+                    self._send(slides[idx])
+            if stop.is_set():
+                break
+            nxt = (idx + 1) % len(slides)
+            if transition == 'fade':
+                a = Image.frombytes('RGB', (WIDTH, HEIGHT), slides[idx], 'raw', 'BGR;16')
+                b = Image.frombytes('RGB', (WIDTH, HEIGHT), slides[nxt], 'raw', 'BGR;16')
+                step = self.FADE_SECONDS / self.FADE_FRAMES
+                for i in range(1, self.FADE_FRAMES):
+                    if stop.is_set():
+                        return
+                    self._send(rgb_to_framebuffer(Image.blend(a, b, i / self.FADE_FRAMES)))
+                    stop.wait(step)
+            idx = nxt
+            self._send(slides[idx])
 
 
 class IPCServer:
@@ -359,6 +516,8 @@ class IPCServer:
             conn.close()
 
     def _dispatch(self, cmd, uid):
+        import base64
+        from io import BytesIO
         state = self.display_state
         action = cmd.get('action')
         if action == 'brightness_up':
@@ -371,39 +530,67 @@ class IPCServer:
             layout = cmd.get('layout')
             if layout is not None and layout not in LAYOUTS:
                 raise ValueError(f"unknown layout {layout!r}")
-            state.set_layout(layout, cmd.get('extra_watts'), cmd.get('power_max'))
-        elif action == 'image' and cmd.get('resume'):
-            if not state.image_data:
-                raise ValueError("no image to resume")
-            state.set_image_mode(state.image_data, state.image_name, state.image_fit)
-        elif action == 'image':
-            import base64
-            from io import BytesIO
-            fit = cmd.get('fit', 'fill') if cmd.get('fit') in FITS else 'fill'
-            img = Image.open(BytesIO(base64.b64decode(cmd['data'])))
-            state.set_image_mode(rgb_to_framebuffer(fit_image(img, fit)),
-                                 name=cmd.get('name'), fit=fit)
+            widgets = False
+            if 'widgets' in cmd:
+                widgets = validate_widgets(cmd['widgets'])
+                if cmd['widgets'] is not None and widgets is None:
+                    raise ValueError("invalid widget layout")
+            state.set_layout(layout, cmd.get('extra_watts'), cmd.get('power_max'), widgets)
+        elif action in ('image', 'slides'):
+            if cmd.get('resume'):
+                if not state.slides:
+                    raise ValueError("no images to resume")
+                state.set_slides(state.slides, state.slide_names, state.slide_interval,
+                                 state.slide_transition, state.slide_fit)
+                return {'status': 'ok'}
+            fit = cmd.get('fit') if cmd.get('fit') in FITS else 'fill'
+            if action == 'image':
+                images, names = [cmd['data']], [cmd.get('name')]
+            else:
+                images = list(cmd.get('images', []))
+                names = list(cmd.get('names', []))
+            if not images:
+                raise ValueError("no images given")
+            if len(images) > MAX_SLIDES:
+                raise ValueError(f"at most {MAX_SLIDES} images")
+            frames = [rgb_to_framebuffer(fit_image(Image.open(BytesIO(base64.b64decode(d))), fit))
+                      for d in images]
+            interval = max(0.5, min(3600.0, float(cmd.get('interval', state.slide_interval))))
+            transition = 'fade' if cmd.get('transition', state.slide_transition) == 'fade' else 'cut'
+            state.set_slides(frames, names[:len(frames)], interval, transition, fit)
+        elif action == 'slide_options':
+            interval = cmd.get('interval')
+            transition = cmd.get('transition')
+            state.set_slide_options(
+                None if interval is None else max(0.5, min(3600.0, float(interval))),
+                None if transition is None else ('fade' if transition == 'fade' else 'cut'))
         elif action == 'solid':
             color = tuple(int(max(0, min(255, c))) for c in cmd['color'][:3])
             img = Image.new('RGB', (WIDTH, HEIGHT), color=color)
             state.set_solid_mode(rgb_to_framebuffer(img), color)
-        elif action == 'video' and cmd.get('resume'):
-            if not state.video:
-                raise ValueError("no video to resume")
-            state.set_video_mode(dict(state.video, uid=uid))
         elif action == 'video':
+            if os.geteuid() == 0 and uid is None:
+                raise PermissionError("cannot identify the requesting user")
+            if cmd.get('resume'):
+                if not state.video:
+                    raise ValueError("no video to resume")
+                state.set_video_mode(dict(state.video, uid=uid))
+                return {'status': 'ok'}
             path = cmd['path']
             if not os.path.isabs(path):
                 raise ValueError("video path must be absolute")
-            fit = cmd.get('fit', 'fill') if cmd.get('fit') in FITS else 'fill'
+            start = max(0.0, float(cmd.get('start') or 0))
+            end = cmd.get('end')
+            end = float(end) if end else None
+            if end is not None and end <= start:
+                raise ValueError("trim end must be after start")
+            fit = cmd.get('fit') if cmd.get('fit') in FITS else 'fill'
             state.set_video_mode({'path': path, 'fit': fit,
                                   'fps': max(1, min(30, int(cmd.get('fps', 15)))),
-                                  'uid': uid})
+                                  'start': start, 'end': end, 'uid': uid})
         elif action == 'status':
             return {'status': 'ok', **state.status()}
         elif action == 'preview':
-            import base64
-            from io import BytesIO
             frame = state.last_frame
             if not frame:
                 return {'status': 'ok', 'png': None}
@@ -1122,7 +1309,59 @@ def render_monitor_image(info, fonts):
 
     return img
 
+# ---------------------------------------------------------------------------
+# Widget dashboard ("usage" layout)
+#
+# The dashboard is a list of widgets, each {metric, style, x, y, w, h} in panel
+# pixels. The desktop app edits this list; the default reproduces the original
+# CPU/GPU rings over memory and power cards.
+# ---------------------------------------------------------------------------
+
+METRICS = {
+    'cpu': 'CPU usage', 'gpu': 'GPU usage', 'ram': 'Memory', 'vram': 'GPU memory',
+    'power': 'Power', 'cpu_temp': 'CPU temperature', 'gpu_temp': 'GPU temperature',
+    'clock': 'Clock',
+}
+STYLES = ('ring', 'card')
+MIN_SIZE = {'ring': (60, 60), 'card': (56, 36)}
+MAX_WIDGETS = 12
+
+DEFAULT_WIDGETS = [
+    {'metric': 'cpu', 'style': 'ring', 'x': 8, 'y': 4, 'w': 144, 'h': 144},
+    {'metric': 'gpu', 'style': 'ring', 'x': 168, 'y': 4, 'w': 144, 'h': 144},
+    {'metric': 'ram', 'style': 'card', 'x': 8, 'y': 160, 'w': 148, 'h': 72},
+    {'metric': 'power', 'style': 'card', 'x': 164, 'y': 160, 'w': 148, 'h': 72},
+]
+
+
+def validate_widgets(widgets):
+    """Return a cleaned copy of a widget list, or None (= default layout) if it
+    isn't a usable list. Sizes and positions are clamped onto the panel so a bad
+    saved layout can never crash the renderer."""
+    if not isinstance(widgets, list) or not widgets:
+        return None
+    out = []
+    for w in widgets[:MAX_WIDGETS]:
+        if not isinstance(w, dict) or w.get('metric') not in METRICS:
+            continue
+        style = w.get('style') if w.get('style') in STYLES else 'card'
+        if w['metric'] == 'clock':
+            style = 'card'
+        try:
+            mw, mh = MIN_SIZE[style]
+            ww = int(max(mw, min(WIDTH, float(w.get('w', mw)))))
+            hh = int(max(mh, min(HEIGHT, float(w.get('h', mh)))))
+            x = int(max(0, min(WIDTH - ww, float(w.get('x', 0)))))
+            y = int(max(0, min(HEIGHT - hh, float(w.get('y', 0)))))
+        except (TypeError, ValueError):
+            continue
+        out.append({'metric': w['metric'], 'style': style, 'x': x, 'y': y, 'w': ww, 'h': hh})
+    return out or None
+
+
 _usage_font_cache = {}
+_usage_font_files = None
+
 
 def _find_family_font(family, style):
     """Return a font file for `family` in `style` via fc-match, or None if the
@@ -1137,39 +1376,107 @@ def _find_family_font(family, style):
         pass
     return None
 
-def load_usage_fonts(ss):
-    """Fonts for the usage dashboard at supersample scale `ss`. Prefers
-    Montserrat (geometric numerals) and falls back to DejaVu Sans."""
-    if ss in _usage_font_cache:
-        return _usage_font_cache[ss]
-    num = _find_family_font('Montserrat', 'SemiBold')
-    txt = _find_family_font('Montserrat', 'Medium')
-    if not (num and txt):
-        num = _find_font_file(bold=True)
-        txt = _find_font_file(bold=False)
-    sizes = {'ring': 48, 'ring_small': 40, 'ring_unit': 17, 'ring_label': 13, 'ring_sub': 13,
-             'temp': 15, 'card': 25, 'card_small': 20, 'unit': 12, 'label': 10, 'small': 9}
-    try:
-        fonts = {k: ImageFont.truetype(num if k in ('ring', 'ring_small', 'temp', 'card', 'card_small') else txt, v * ss)
-                 for k, v in sizes.items()}
-    except (OSError, TypeError):
-        d = ImageFont.load_default()
-        fonts = {k: d for k in sizes}
-    _usage_font_cache[ss] = fonts
-    return fonts
+
+def usage_font(kind, px):
+    """Dashboard font: 'num' (numerals) or 'txt', at a pixel size. Prefers
+    Montserrat and falls back to DejaVu Sans."""
+    global _usage_font_files
+    if _usage_font_files is None:
+        num = _find_family_font('Montserrat', 'SemiBold')
+        txt = _find_family_font('Montserrat', 'Medium')
+        if not (num and txt):
+            num, txt = _find_font_file(bold=True), _find_font_file(bold=False)
+        _usage_font_files = {'num': num, 'txt': txt}
+    px = max(1, int(round(px)))
+    key = (kind, px)
+    if key not in _usage_font_cache:
+        try:
+            _usage_font_cache[key] = ImageFont.truetype(_usage_font_files[kind], px)
+        except (OSError, TypeError, AttributeError):
+            _usage_font_cache[key] = ImageFont.load_default()
+    return _usage_font_cache[key]
+
 
 def _lerp(a, b, t):
     return tuple(round(x + (y - x) * t) for x, y in zip(a, b))
 
-def render_usage_image(info, fonts=None, extra_watts=0.0, power_max=750.0):
-    """Render the usage dashboard: CPU and GPU ring gauges over RAM and power
-    cards. Drawn at 3x and downsampled so arcs and text are anti-aliased."""
-    from PIL import ImageFilter, ImageChops
 
-    SS = 3
-    W, H = WIDTH * SS, HEIGHT * SS
-    F = load_usage_fonts(SS)
+CPU_G = ((0, 220, 255), (70, 110, 255))
+GPU_G = ((255, 196, 60), (255, 84, 112))
+RAM_G = ((160, 110, 255), (236, 92, 214))
+VRAM_G = ((255, 120, 200), (255, 196, 60))
+PWR_G = ((120, 236, 140), (255, 170, 40))
+TEMP_G = ((60, 220, 160), (255, 70, 70))
+CLOCK_G = ((200, 205, 215), (120, 128, 142))
 
+
+def metric_view(metric, info, extra_watts=0.0, power_max=750.0):
+    """Everything a widget needs to draw one metric. `pct` is 0-100 or None
+    when the metric is unavailable."""
+    gb = 1024
+    if metric == 'cpu':
+        p = info.get('cpu_percent', 0.0)
+        freq = f"{info['cpu_freq']:.2f} GHz" if info.get('cpu_freq') else None
+        return dict(label='CPU', colors=CPU_G, pct=p, value=f"{p:.0f}", unit='%',
+                    sub=freq, temp=info.get('cpu_temp') or None, side=[freq] if freq else [])
+    if metric == 'gpu':
+        if not info.get('gpu_present'):
+            return dict(label='GPU', colors=GPU_G, pct=None, value='--', unit='',
+                        sub='not detected', side=[])
+        p = info.get('gpu_util', 0.0)
+        vram = (f"{info['vram_used'] / gb:.1f} / {info['vram_total'] / gb:.0f} GB"
+                if info.get('vram_total') else None)
+        return dict(label='GPU', colors=GPU_G, pct=p, value=f"{p:.0f}", unit='%', sub=vram,
+                    temp=info.get('gpu_temp') or None, side=[vram] if vram else [])
+    if metric == 'ram':
+        p = info.get('ram_percent', 0.0)
+        used, total = info.get('ram_used', 0.0), info.get('ram_total', 0.0)
+        return dict(label='MEMORY', ring_label='RAM', colors=RAM_G, pct=p,
+                    value=f"{p:.0f}", unit='%', sub=f"{used:.1f} / {total:.0f} GB",
+                    card_value=f"{used:.1f}", card_unit=f"/ {total:.0f} GB",
+                    right=f"{p:.0f}%", side=[])
+    if metric == 'vram':
+        total = info.get('vram_total') or 0
+        if not total:
+            return dict(label='VRAM', colors=VRAM_G, pct=None, value='--', unit='',
+                        sub='not detected', side=[])
+        used = info.get('vram_used', 0.0)
+        p = 100 * used / total
+        return dict(label='VRAM', colors=VRAM_G, pct=p, value=f"{p:.0f}", unit='%',
+                    sub=f"{used / gb:.1f} / {total / gb:.0f} GB",
+                    card_value=f"{used / gb:.1f}", card_unit=f"/ {total / gb:.0f} GB",
+                    right=f"{p:.0f}%", side=[])
+    if metric == 'power':
+        cpu_w, gpu_w = info.get('cpu_power'), info.get('gpu_power')
+        parts = [w for w in (cpu_w, gpu_w) if w is not None]
+        if not parts:
+            return dict(label='POWER', colors=PWR_G, pct=None, value='--', unit='W',
+                        sub='no sensor', right='no sensor', side=[])
+        total = sum(parts) + extra_watts
+        pct = 100 * total / power_max if power_max else 0
+        side = [f"{n} {w:.0f}W" for n, w in (("CPU", cpu_w), ("GPU", gpu_w)) if w is not None]
+        return dict(label='POWER', colors=PWR_G, pct=pct, value=f"{total:.0f}", unit='W',
+                    sub=' · '.join(side), side=side,
+                    right=f"+{extra_watts:.0f} est" if extra_watts else None)
+    if metric in ('cpu_temp', 'gpu_temp'):
+        t = info.get(metric) or 0
+        absent = metric == 'gpu_temp' and not t
+        label = 'CPU TEMP' if metric == 'cpu_temp' else 'GPU TEMP'
+        if absent:
+            return dict(label=label, colors=TEMP_G, pct=None, value='--', unit='°C',
+                        sub='not detected', side=[])
+        return dict(label=label, colors=TEMP_G, pct=min(100.0, t), value=f"{t:.0f}",
+                    unit='°C', side=[], value_color=get_temp_color(t))
+    if metric == 'clock':
+        now = time.localtime()
+        return dict(label=time.strftime('%A', now).upper(), colors=CLOCK_G, pct=None,
+                    value=time.strftime('%H:%M', now), unit='', bar=False,
+                    right=time.strftime('%d %b', now), side=[])
+    raise ValueError(metric)
+
+
+class _Canvas:
+    """Supersampled drawing helpers shared by the dashboard widgets."""
     BG = (5, 6, 9)
     TRACK = (24, 27, 34)
     TICK = (40, 44, 54)
@@ -1178,55 +1485,55 @@ def render_usage_image(info, fonts=None, extra_watts=0.0, power_max=750.0):
     DIM = (78, 83, 96)
     CARD = (13, 15, 20)
     BORDER = (30, 34, 43)
-    CPU_G = ((0, 220, 255), (70, 110, 255))
-    GPU_G = ((255, 196, 60), (255, 84, 112))
-    RAM_G = ((160, 110, 255), (236, 92, 214))
-    PWR_G = ((120, 236, 140), (255, 170, 40))
 
-    def s(v):
-        return round(v * SS)
+    def __init__(self, ss):
+        self.ss = ss
+        self.img = Image.new('RGB', (WIDTH * ss, HEIGHT * ss), self.BG)
+        self.glow = Image.new('RGB', self.img.size, (0, 0, 0))
+        self.d = ImageDraw.Draw(self.img)
+        self.g = ImageDraw.Draw(self.glow)
 
-    img = Image.new('RGB', (W, H), BG)
-    glow = Image.new('RGB', (W, H), (0, 0, 0))
-    d = ImageDraw.Draw(img)
-    g = ImageDraw.Draw(glow)
+    def s(self, v):
+        return round(v * self.ss)
 
-    def tsize(text, font):
-        l, t, r, b = d.textbbox((0, 0), text, font=font)
+    def font(self, kind, px):
+        return usage_font(kind, px * self.ss)
+
+    def tsize(self, text, font):
+        l, t, r, b = self.d.textbbox((0, 0), text, font=font)
         return r - l, b - t, l, t
 
-    def text(x, y, txt, font, fill, anchor='l'):
-        """Draw with the visible top at y; x is left/centre/right edge."""
-        w, _, l, t = tsize(txt, font)
+    def text(self, x, y, txt, font, fill, anchor='l'):
+        w, _, l, t = self.tsize(txt, font)
         if anchor == 'c':
             x -= w / 2
         elif anchor == 'r':
             x -= w
-        d.text((x - l, y - t), txt, font=font, fill=fill)
+        self.d.text((x - l, y - t), txt, font=font, fill=fill)
         return w
 
-    def digit_h(font):
-        _, t, _, b = d.textbbox((0, 0), "0", font=font)
+    def digit_h(self, font):
+        _, t, _, b = self.d.textbbox((0, 0), "0", font=font)
         return b - t, t
 
-    def value_text(x, y, value, unit, vfont, ufont, anchor='l', gap=2):
+    def value_text(self, x, y, value, unit, vfont, ufont, anchor='l', gap=2,
+                   fill=None):
         """Number with a small trailing unit, both sharing the digit baseline."""
-        vw, _, vl, _ = tsize(value, vfont)
-        uw = tsize(unit, ufont)[0] if unit else 0
-        total = vw + (s(gap) + uw if unit else 0)
+        vw, _, vl, _ = self.tsize(value, vfont)
+        uw = self.tsize(unit, ufont)[0] if unit else 0
+        gap = self.s(gap) if unit else 0
         if anchor == 'c':
-            x -= total / 2
-        dh, dt = digit_h(vfont)
-        d.text((x - vl, y - dt), value, font=vfont, fill=TEXT)
+            x -= (vw + gap + uw) / 2
+        dh, dt = self.digit_h(vfont)
+        self.d.text((x - vl, y - dt), value, font=vfont, fill=fill or self.TEXT)
         if unit:
-            uh, ut = digit_h(ufont)
-            ul = tsize(unit, ufont)[2]
-            d.text((x + vw + s(gap) - ul, y + dh - uh - ut), unit, font=ufont, fill=MUTED)
+            uh, ut = self.digit_h(ufont)
+            ul = self.tsize(unit, ufont)[2]
+            self.d.text((x + vw + gap - ul, y + dh - uh - ut), unit, font=ufont, fill=self.MUTED)
 
-    def gradient_arc(draw, box, start, end, width, colors, span=None):
-        """Arc from start->end degrees with round caps. Colour runs across
-        colors over `span` degrees from start (default: the drawn arc), so a
-        partial fill shows only the matching part of the gradient."""
+    def gradient_arc(self, draw, box, start, end, width, colors, span=None):
+        """Arc from start->end degrees with round caps; colour runs across
+        `colors` over `span` degrees so a partial fill shows its share."""
         if end - start < 0.5:
             return
         span = span or (end - start)
@@ -1237,113 +1544,138 @@ def render_usage_image(info, fonts=None, extra_watts=0.0, power_max=750.0):
             a0 = start + (end - start) * i / steps
             a1 = start + (end - start) * (i + 1) / steps + 0.6
             draw.arc(box, a0, a1, fill=_lerp(*colors, (a0 - start) / span), width=width)
-        for ang, col in ((start, colors[0]), (end, _lerp(*colors, min(1.0, (end - start) / span)))):
+        for ang, col in ((start, colors[0]),
+                         (end, _lerp(*colors, min(1.0, (end - start) / span)))):
             px = cx + r * math.cos(math.radians(ang))
             py = cy + r * math.sin(math.radians(ang))
-            draw.ellipse([px - width / 2, py - width / 2, px + width / 2, py + width / 2], fill=col)
+            draw.ellipse([px - width / 2, py - width / 2, px + width / 2, py + width / 2],
+                         fill=col)
 
-    def ring(cx, cy, label, pct, colors, sub, temp):
-        R, stroke = 66, 10
+    def ring(self, box, v):
+        x, y, w, h = box
+        R = min(w, h) / 2 - 6
+        k = R / 66
+        cx, cy = x + w / 2, y + h / 2
+        s = self.s
+        colors, pct = v['colors'], v['pct']
+        stroke = 10 * k
         A0, SWEEP = 135, 270
-        box = [s(cx - R), s(cy - R), s(cx + R), s(cy + R)]
-        # Ticks just outside the ring, every 10%.
+        rbox = [s(cx - R), s(cy - R), s(cx + R), s(cy + R)]
         for i in range(11):
             ang = math.radians(A0 + SWEEP * i / 10)
-            r0, r1 = R + 3, R + (6 if i % 5 == 0 else 4.5)
+            r0, r1 = R + 3 * k, R + (6 if i % 5 == 0 else 4.5) * k
             lit = pct is not None and pct >= i * 10 and pct > 0
-            d.line([(s(cx + r0 * math.cos(ang)), s(cy + r0 * math.sin(ang))),
-                    (s(cx + r1 * math.cos(ang)), s(cy + r1 * math.sin(ang)))],
-                   fill=_lerp(*colors, i / 10) if lit else TICK, width=s(1))
-        gradient_arc(d, box, A0, A0 + SWEEP, s(stroke), (TRACK, TRACK))
+            self.d.line([(s(cx + r0 * math.cos(ang)), s(cy + r0 * math.sin(ang))),
+                         (s(cx + r1 * math.cos(ang)), s(cy + r1 * math.sin(ang)))],
+                        fill=_lerp(*colors, i / 10) if lit else self.TICK,
+                        width=max(1, s(k)))
+        self.gradient_arc(self.d, rbox, A0, A0 + SWEEP, s(stroke), (self.TRACK, self.TRACK))
         if pct is not None and pct > 0:
             end = A0 + SWEEP * max(0.01, min(pct, 100) / 100)
-            gradient_arc(d, box, A0, end, s(stroke), colors, SWEEP)
-            gradient_arc(g, box, A0, end, s(stroke + 4), colors, SWEEP)
+            self.gradient_arc(self.d, rbox, A0, end, s(stroke), colors, SWEEP)
+            self.gradient_arc(self.g, rbox, A0, end, s(stroke + 4 * k), colors, SWEEP)
 
-        text(s(cx), s(cy - 41), label, F['ring_label'], MUTED, 'c')
-        value = "--" if pct is None else f"{pct:.0f}"
-        unit = "" if pct is None else "%"
-        vfont = F['ring']
-        if tsize(value, vfont)[0] + s(2) + tsize(unit, F['ring_unit'])[0] > s(2 * (R - stroke) - 14):
-            vfont = F['ring_small']
-        value_text(s(cx), s(cy - 22), value, unit, vfont, F['ring_unit'], 'c')
-        if sub:
-            text(s(cx), s(cy + 20), sub, F['ring_sub'], MUTED, 'c')
+        self.text(s(cx), s(cy - 41 * k), v.get('ring_label', v['label']),
+                  self.font('txt', 13 * k), self.MUTED, 'c')
+        vfont, ufont = self.font('num', 48 * k), self.font('txt', 17 * k)
+        unit = v['unit'] if v['pct'] is not None else ''
+        if (self.tsize(v['value'], vfont)[0] + s(2) + (self.tsize(unit, ufont)[0] if unit else 0)
+                > s(2 * (R - stroke) - 14 * k)):
+            vfont = self.font('num', 40 * k)
+        self.value_text(s(cx), s(cy - 22 * k), v['value'], unit, vfont, ufont, 'c',
+                        fill=v.get('value_color'))
+        if v.get('sub'):
+            self.text(s(cx), s(cy + 20 * k), v['sub'], self.font('txt', 13 * k), self.MUTED, 'c')
+        temp = v.get('temp')
         if temp:
             col = get_temp_color(temp)
             label_t = f"{temp:.0f}°C"
-            tw = tsize(label_t, F['temp'])[0]
-            x0 = s(cx) - (tw + s(11)) / 2
-            th, _ = digit_h(F['temp'])
-            d.ellipse([x0, s(cy + 50) + th / 2 - s(3.5), x0 + s(7), s(cy + 50) + th / 2 + s(3.5)], fill=col)
-            text(x0 + s(11), s(cy + 50), label_t, F['temp'], TEXT)
+            tf = self.font('num', 15 * k)
+            tw = self.tsize(label_t, tf)[0]
+            x0 = s(cx) - (tw + s(11 * k)) / 2
+            th, _ = self.digit_h(tf)
+            ty = s(cy + 50 * k)
+            self.d.ellipse([x0, ty + th / 2 - s(3.5 * k), x0 + s(7 * k), ty + th / 2 + s(3.5 * k)],
+                           fill=col)
+            self.text(x0 + s(11 * k), ty, label_t, tf, self.TEXT)
 
-    def card(box, label, right, value, unit, frac, colors, side=()):
-        x0, y0, x1, y1 = [s(v) for v in box]
-        d.rounded_rectangle([x0, y0, x1, y1], radius=s(12), fill=CARD, outline=BORDER, width=s(1))
-        pad = s(12)
-        text(x0 + pad, y0 + s(11), label, F['label'], MUTED)
+    def card(self, box, v):
+        bx, by, bw, bh = box
+        s = self.s
+        k = bh / 72
+        x0, y0, x1, y1 = s(bx), s(by), s(bx + bw), s(by + bh)
+        self.d.rounded_rectangle([x0, y0, x1, y1], radius=s(min(12, bh / 4)), fill=self.CARD,
+                                 outline=self.BORDER, width=max(1, s(1)))
+        pad = s(max(6, 12 * min(k, bw / 148)))
+        self.text(x0 + pad, y0 + s(11 * k), v['label'], self.font('txt', 10 * k), self.MUTED)
+        right = v.get('right') if 'right' in v else None
+        if right is None and v.get('temp'):
+            right = f"{v['temp']:.0f}°C"
         if right:
-            text(x1 - pad, y0 + s(12), right, F['small'], DIM, 'r')
-        # Shrink the number if it would run into the side lines.
-        side_w = max((tsize(t, F['small'])[0] for t in side), default=0)
+            col = get_temp_color(v['temp']) if v.get('temp') and right.endswith('°C') else self.DIM
+            self.text(x1 - pad, y0 + s(12 * k), right, self.font('txt', 9 * k), col, 'r')
+        value = v.get('card_value', v['value'])
+        unit = v.get('card_unit', v['unit'] if v['pct'] is not None or v['unit'] == 'W' else '')
+        side = v.get('side') or []
+        small = self.font('txt', 9 * k)
+        side_w = max((self.tsize(t, small)[0] for t in side), default=0)
         avail = (x1 - x0) - 2 * pad - (side_w + s(6) if side else 0)
-        vfont = F['card']
-        if tsize(value, vfont)[0] + s(3) + tsize(unit, F['unit'])[0] > avail:
-            vfont = F['card_small']
-        value_text(x0 + pad, y0 + s(27), value, unit, vfont, F['unit'], gap=3)
+        ufont = self.font('txt', 12 * k)
+        uw = self.tsize(unit, ufont)[0] if unit else 0
+        vfont = None
+        for size in (25, 22, 20, 17, 14):
+            vfont = self.font('num', size * k)
+            if self.tsize(value, vfont)[0] + s(3) + uw <= avail:
+                break
+        self.value_text(x0 + pad, y0 + s(27 * k), value, unit, vfont, ufont, gap=3,
+                        fill=v.get('value_color'))
         for i, line in enumerate(side):
-            text(x1 - pad, y0 + s(29 + 12 * i), line, F['small'], MUTED, 'r')
-        by0, by1 = y1 - s(15), y1 - s(10)
-        bx0, bx1 = x0 + pad, x1 - pad
-        d.rounded_rectangle([bx0, by0, bx1, by1], radius=s(3), fill=TRACK)
-        if frac:
-            fx = bx0 + (bx1 - bx0) * max(0.0, min(frac, 1.0))
-            fx = max(fx, bx0 + (by1 - by0))
-            bar = Image.new('RGB', (int(fx - bx0) + 1, by1 - by0))
-            bd = ImageDraw.Draw(bar)
-            for x in range(bar.width):
-                bd.line([(x, 0), (x, bar.height)],
-                        fill=_lerp(*colors, x / max(1, bx1 - bx0)))
-            mask = Image.new('L', bar.size, 0)
-            ImageDraw.Draw(mask).rounded_rectangle([0, 0, bar.width - 1, bar.height - 1],
-                                                   radius=s(3), fill=255)
-            img.paste(bar, (int(bx0), by0), mask)
-            glow.paste(bar, (int(bx0), by0), mask)
+            self.text(x1 - pad, y0 + s((29 + 12 * i) * k), line, small, self.MUTED, 'r')
+        if v.get('bar', True):
+            by0, by1 = y1 - s(15 * k), y1 - s(10 * k)
+            bx0, bx1 = x0 + pad, x1 - pad
+            rad = max(1, (by1 - by0) // 2)
+            self.d.rounded_rectangle([bx0, by0, bx1, by1], radius=rad, fill=self.TRACK)
+            frac = None if v['pct'] is None else v['pct'] / 100
+            if frac:
+                fx = bx0 + (bx1 - bx0) * max(0.0, min(frac, 1.0))
+                fx = max(fx, bx0 + (by1 - by0))
+                bar = Image.new('RGB', (int(fx - bx0) + 1, max(1, by1 - by0)))
+                bd = ImageDraw.Draw(bar)
+                for xx in range(bar.width):
+                    bd.line([(xx, 0), (xx, bar.height)],
+                            fill=_lerp(*v['colors'], xx / max(1, bx1 - bx0)))
+                mask = Image.new('L', bar.size, 0)
+                ImageDraw.Draw(mask).rounded_rectangle([0, 0, bar.width - 1, bar.height - 1],
+                                                       radius=rad, fill=255)
+                self.img.paste(bar, (int(bx0), by0), mask)
+                self.glow.paste(bar, (int(bx0), by0), mask)
 
-    # Top: CPU and GPU rings.
-    cpu_freq = f"{info['cpu_freq']:.2f} GHz" if info.get('cpu_freq') else None
-    ring(80, 76, "CPU", info['cpu_percent'], CPU_G, cpu_freq, info.get('cpu_temp'))
-    if info.get('gpu_present'):
-        vram = (f"{info['vram_used'] / 1024:.1f} / {info['vram_total'] / 1024:.0f} GB"
-                if info.get('vram_total') else None)
-        ring(240, 76, "GPU", info['gpu_util'], GPU_G, vram, info.get('gpu_temp'))
-    else:
-        ring(240, 76, "GPU", None, GPU_G, "not detected", None)
+    def finish(self):
+        from PIL import ImageFilter, ImageChops
+        glow = self.glow.filter(ImageFilter.GaussianBlur(self.s(5)))
+        glow = Image.eval(glow, lambda v: v * 0.55)
+        img = ImageChops.add(self.img, glow)
+        if self.ss == 1:
+            return img
+        return img.resize((WIDTH, HEIGHT), Image.Resampling.LANCZOS)
 
-    # Bottom: memory and power cards.
-    ram = info.get('ram_percent', 0.0)
-    card((8, 160, 156, 232), "MEMORY", f"{ram:.0f}%",
-         f"{info.get('ram_used', 0):.1f}", f"/ {info.get('ram_total', 0):.0f} GB",
-         ram / 100, RAM_G)
 
-    cpu_w, gpu_w = info.get('cpu_power'), info.get('gpu_power')
-    parts = [w for w in (cpu_w, gpu_w) if w is not None]
-    if parts:
-        total = sum(parts) + extra_watts
-        side = [f"{n} {w:.0f}W" for n, w in (("CPU", cpu_w), ("GPU", gpu_w))
-                if w is not None]
-        card((164, 160, 312, 232), "POWER", f"+{extra_watts:.0f} est" if extra_watts else None,
-             f"{total:.0f}", "W", total / power_max if power_max else None, PWR_G, side)
-    else:
-        card((164, 160, 312, 232), "POWER", "no sensor", "--", "W", None, PWR_G)
+def render_usage_image(info, fonts=None, extra_watts=0.0, power_max=750.0,
+                       widgets=None, ss=3):
+    """Render the widget dashboard. Drawn at `ss`x and downsampled so arcs and
+    text are anti-aliased (the app's editor uses ss=1 while dragging)."""
+    widgets = validate_widgets(widgets) or DEFAULT_WIDGETS
+    c = _Canvas(ss)
+    for w in widgets:
+        v = metric_view(w['metric'], info, extra_watts, power_max)
+        box = (w['x'], w['y'], w['w'], w['h'])
+        if w['style'] == 'ring':
+            c.ring(box, v)
+        else:
+            c.card(box, v)
+    return c.finish()
 
-    # Soft bloom under the lit arcs and bars.
-    glow = glow.filter(ImageFilter.GaussianBlur(s(5)))
-    glow = Image.eval(glow, lambda v: v * 0.55)
-    img = ImageChops.add(img, glow)
-
-    return img.resize((WIDTH, HEIGHT), Image.Resampling.LANCZOS)
 
 def render_monitor_display(info, fonts, layout='classic', **kw):
     if layout == 'usage':
@@ -1367,7 +1699,8 @@ def cmd_monitor(device, args):
     display_state = DisplayState(layout=args.layout or 'usage',
                                  extra_watts=args.extra_watts, power_max=args.power_max)
     display_state.load()
-    player = VideoPlayer(device, display_state)
+    video = VideoPlayer(device, display_state)
+    slideshow = SlideshowPlayer(device, display_state)
 
     ipc_server = IPCServer(device, display_state)
     ipc_server.start()
@@ -1380,22 +1713,44 @@ def cmd_monitor(device, args):
             mode, data = display_state.get_state()
 
             if mode == 'video':
-                player.ensure(display_state.video)
+                video.ensure(display_state.video)
             else:
-                player.stop()
+                video.stop()
+            if mode == 'slides':
+                with display_state.lock:
+                    key = (display_state.slides_rev, display_state.slide_interval,
+                           display_state.slide_transition)
+                    slides = list(display_state.slides)
+                    interval = display_state.slide_interval
+                    transition = display_state.slide_transition
+                slideshow.ensure(key, slides, interval, transition)
+            else:
+                slideshow.stop()
+
+            # Sensors are read in every mode so the desktop app can show them.
+            info = get_system_info()
+            display_state.last_info = info
 
             if mode == 'monitor':
-                info = get_system_info()
                 with display_state.lock:
-                    layout = display_state.layout
+                    layout, widgets = display_state.layout, display_state.widgets
                     extra, pmax = display_state.extra_watts, display_state.power_max
-                framebuffer = render_monitor_display(info, fonts, layout=layout,
-                                                     extra_watts=extra, power_max=pmax)
+                try:
+                    framebuffer = render_monitor_display(info, fonts, layout=layout,
+                                                         widgets=widgets, extra_watts=extra,
+                                                         power_max=pmax)
+                except Exception as e:
+                    # Never let a bad layout take the service down.
+                    print(f"\nRender failed ({e}); using the default layout", file=sys.stderr)
+                    display_state.set_layout(widgets=None)
+                    with display_state.lock:
+                        display_state.error = f"Layout could not be drawn: {e}"
+                    framebuffer = render_monitor_display(info, fonts, layout='usage')
                 device.send_frame(framebuffer)
                 display_state.last_frame = framebuffer
                 frame_count += 1
                 print(f"[MONITOR] Frame {frame_count:4d} | CPU: {info['cpu_temp']:5.1f}°C ({info['cpu_percent']:4.1f}%) {info['cpu_freq']:.2f}GHz | GPU: {info['gpu_temp']:5.1f}°C ({info['gpu_util']:4.1f}%)", end='\r')
-            elif mode in ('image', 'solid') and data:
+            elif mode == 'solid' and data:
                 # Re-sent every interval so the panel never falls back to its
                 # built-in screen.
                 device.send_frame(data)
@@ -1406,7 +1761,8 @@ def cmd_monitor(device, args):
     except KeyboardInterrupt:
         print(f"\n\nStopped after {frame_count} frames")
     finally:
-        player.stop()
+        video.stop()
+        slideshow.stop()
         ipc_server.stop()
 
 def cmd_image(device, args):
