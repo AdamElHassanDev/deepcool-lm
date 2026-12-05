@@ -16,7 +16,7 @@ import subprocess
 import threading
 import glob
 import math
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageMath
 
 VENDOR_ID = 0x3633
 PRODUCT_ID = 0x0026
@@ -27,37 +27,272 @@ HEIGHT = 240
 # Frame header that works
 FRAME_HEADER = bytes([0xaa, 0x08, 0x00, 0x00, 0x01, 0x00, 0x58, 0x02, 0x00, 0x2c, 0x01, 0xbc, 0x11])
 
-# IPC socket path
-SOCKET_PATH = "/var/run/deepcool-lm.sock"
+# IPC socket path and persisted state (overridable for unprivileged testing)
+SOCKET_PATH = os.environ.get("DEEPCOOL_LM_SOCKET", "/var/run/deepcool-lm.sock")
+STATE_DIR = os.environ.get("DEEPCOOL_LM_STATE_DIR", "/var/lib/deepcool-lm")
+FRAME_BYTES = WIDTH * HEIGHT * 2
+LAYOUTS = ('usage', 'classic')
+FITS = ('fill', 'fit')
+
+
+def fit_image(img, fit='fill', background=(0, 0, 0)):
+    """Scale an image onto the 320x240 panel: 'fill' crops, 'fit' letterboxes."""
+    img = img.convert('RGB')
+    if img.size == (WIDTH, HEIGHT):
+        return img
+    sw, sh = img.size
+    if fit == 'fit':
+        scale = min(WIDTH / sw, HEIGHT / sh)
+    else:
+        scale = max(WIDTH / sw, HEIGHT / sh)
+    nw, nh = max(1, round(sw * scale)), max(1, round(sh * scale))
+    img = img.resize((nw, nh), Image.Resampling.LANCZOS)
+    out = Image.new('RGB', (WIDTH, HEIGHT), background)
+    out.paste(img, ((WIDTH - nw) // 2, (HEIGHT - nh) // 2))
+    return out
+
 
 class DisplayState:
-    """Manages the current display state"""
-    def __init__(self):
-        self.mode = 'monitor'  # 'monitor', 'image', 'solid'
-        self.data = None  # Store image framebuffer or color
+    """What the panel should show, shared between the render loop, the video
+    player and the IPC server. Persisted so the service resumes after reboot."""
+
+    def __init__(self, layout='usage', extra_watts=0.0, power_max=750.0):
         self.lock = threading.Lock()
+        self.changed = threading.Event()
+        self.mode = 'monitor'          # 'monitor' | 'image' | 'solid' | 'video'
+        self.data = None               # RGB565 framebuffer for image/solid
+        self.image_data = None         # last image shown, kept for resuming
+        self.layout = layout
+        self.extra_watts = extra_watts
+        self.power_max = power_max
+        self.color = (0, 0, 0)
+        self.image_name = None
+        self.image_fit = 'fill'
+        self.video = None              # {'path', 'fit', 'fps', 'uid'}
+        self.error = None
+        self.last_frame = None         # last RGB565 frame sent, for previews
+        self.brightness_steps = 0
+
+    # -- persistence -------------------------------------------------------
+    def _state_file(self):
+        return os.path.join(STATE_DIR, 'state.json')
+
+    def load(self):
+        try:
+            with open(self._state_file()) as f:
+                saved = json.load(f)
+        except (OSError, ValueError):
+            return
+        self.layout = saved.get('layout', self.layout) if saved.get('layout') in LAYOUTS else self.layout
+        self.extra_watts = float(saved.get('extra_watts', self.extra_watts))
+        self.power_max = float(saved.get('power_max', self.power_max))
+        self.color = tuple(saved.get('color', self.color))
+        self.image_name = saved.get('image_name')
+        self.image_fit = saved.get('image_fit', 'fill')
+        self.video = saved.get('video')
+        mode = saved.get('mode', 'monitor')
+        try:
+            with open(os.path.join(STATE_DIR, 'image.rgb565'), 'rb') as f:
+                data = f.read()
+            if len(data) == FRAME_BYTES:
+                self.image_data = data
+        except OSError:
+            pass
+        if mode == 'image' and self.image_data:
+            self.mode, self.data = 'image', self.image_data
+        elif mode == 'solid':
+            self.mode = 'solid'
+            self.data = rgb_to_framebuffer(Image.new('RGB', (WIDTH, HEIGHT), self.color))
+        elif mode == 'video' and self.video:
+            self.mode = 'video'
+
+    def save(self):
+        """Write state to disk; silently skipped when STATE_DIR isn't writable."""
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            if self.mode == 'image' and self.data:
+                with open(os.path.join(STATE_DIR, 'image.rgb565'), 'wb') as f:
+                    f.write(self.data)
+                os.chmod(os.path.join(STATE_DIR, 'image.rgb565'), 0o600)
+            tmp = self._state_file() + '.tmp'
+            with open(tmp, 'w') as f:
+                json.dump({
+                    'mode': self.mode, 'layout': self.layout,
+                    'extra_watts': self.extra_watts, 'power_max': self.power_max,
+                    'color': list(self.color), 'image_name': self.image_name,
+                    'image_fit': self.image_fit, 'video': self.video,
+                }, f, indent=2)
+            os.replace(tmp, self._state_file())
+        except OSError:
+            pass
+
+    # -- mutations (each wakes the render loop) ---------------------------
+    def _set(self, **kw):
+        with self.lock:
+            for k, v in kw.items():
+                setattr(self, k, v)
+            self.error = kw.get('error')
+            self.save()
+        self.changed.set()
 
     def set_monitor_mode(self):
-        with self.lock:
-            self.mode = 'monitor'
-            self.data = None
+        self._set(mode='monitor', data=None)
 
-    def set_image_mode(self, framebuffer):
-        with self.lock:
-            self.mode = 'image'
-            self.data = framebuffer
+    def set_image_mode(self, framebuffer, name=None, fit='fill'):
+        self._set(mode='image', data=framebuffer, image_data=framebuffer,
+                  image_name=name, image_fit=fit)
 
-    def set_solid_mode(self, framebuffer):
+    def set_solid_mode(self, framebuffer, color=(0, 0, 0)):
+        self._set(mode='solid', data=framebuffer, color=tuple(color))
+
+    def set_video_mode(self, video):
+        self._set(mode='video', data=None, video=video)
+
+    def set_layout(self, layout=None, extra_watts=None, power_max=None):
+        kw = {}
+        if layout is not None:
+            kw['layout'] = layout
+        if extra_watts is not None:
+            kw['extra_watts'] = float(extra_watts)
+        if power_max is not None:
+            kw['power_max'] = float(power_max)
         with self.lock:
-            self.mode = 'solid'
-            self.data = framebuffer
+            for k, v in kw.items():
+                setattr(self, k, v)
+            self.save()
+        self.changed.set()
+
+    def fail(self, message):
+        """Fall back to the monitor and remember why (shown by `status`)."""
+        with self.lock:
+            self.mode, self.data, self.error = 'monitor', None, message
+            self.save()
+        self.changed.set()
 
     def get_state(self):
         with self.lock:
             return self.mode, self.data
 
+    def status(self):
+        with self.lock:
+            return {
+                'mode': self.mode, 'layout': self.layout,
+                'extra_watts': self.extra_watts, 'power_max': self.power_max,
+                'color': list(self.color), 'image_name': self.image_name,
+                'image_fit': self.image_fit, 'video': self.video,
+                'has_image': self.image_data is not None,
+                'error': self.error,
+            }
+
+
+class VideoPlayer:
+    """Streams a video file to the panel by piping it through ffmpeg.
+
+    ffmpeg runs as the user who asked for the video (never as root), loops the
+    file forever and is throttled by the pipe; frames are paced here.
+    """
+
+    def __init__(self, device, display_state):
+        self.device = device
+        self.state = display_state
+        self.thread = None
+        self.proc = None
+        self.stop_event = threading.Event()
+        self.current = None
+
+    def ensure(self, video):
+        """Start playing `video` unless that exact video is already playing."""
+        if self.thread and self.thread.is_alive() and self.current == video:
+            return
+        self.stop()
+        self.current = dict(video)
+        self.stop_event = threading.Event()
+        self.thread = threading.Thread(target=self._run, args=(self.current, self.stop_event),
+                                       daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+        proc = self.proc
+        if proc and proc.poll() is None:
+            proc.kill()
+        if self.thread and self.thread is not threading.current_thread():
+            self.thread.join(timeout=2)
+        self.thread = None
+        self.current = None
+
+    @staticmethod
+    def _drop_privileges(uid):
+        """subprocess kwargs that run the child as `uid` with its groups."""
+        if uid is None or os.geteuid() != 0 or uid == 0:
+            return {}
+        import pwd
+        try:
+            pw = pwd.getpwuid(uid)
+            groups = os.getgrouplist(pw.pw_name, pw.pw_gid)
+            return {'user': uid, 'group': pw.pw_gid, 'extra_groups': groups,
+                    'env': {'PATH': '/usr/bin:/bin', 'HOME': pw.pw_dir}}
+        except KeyError:
+            return {'user': uid, 'group': uid, 'extra_groups': []}
+
+    def _run(self, video, stop):
+        fps = max(1, min(30, int(video.get('fps', 15))))
+        if video.get('fit') == 'fit':
+            vf = (f"fps={fps},scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,"
+                  f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2:black")
+        else:
+            vf = (f"fps={fps},scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
+                  f"crop={WIDTH}:{HEIGHT}")
+        cmd = ['ffmpeg', '-nostdin', '-loglevel', 'error', '-stream_loop', '-1',
+               '-i', video['path'], '-an', '-vf', vf,
+               '-pix_fmt', 'rgb565le', '-f', 'rawvideo', 'pipe:1']
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                         **self._drop_privileges(video.get('uid')))
+        except (OSError, ValueError) as e:
+            self.state.fail(f"Could not start ffmpeg: {e}")
+            return
+        proc = self.proc
+        interval = 1.0 / fps
+        next_at = time.monotonic()
+        frames = 0
+        try:
+            while not stop.is_set():
+                buf = bytearray()
+                while len(buf) < FRAME_BYTES:
+                    chunk = proc.stdout.read(FRAME_BYTES - len(buf))
+                    if not chunk:
+                        break
+                    buf += chunk
+                if len(buf) < FRAME_BYTES:
+                    break
+                frame = bytes(buf)
+                self.device.send_frame(frame)
+                self.state.last_frame = frame
+                frames += 1
+                next_at += interval
+                delay = next_at - time.monotonic()
+                if delay > 0:
+                    stop.wait(delay)
+                elif delay < -1.0:
+                    next_at = time.monotonic()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            if not stop.is_set():
+                err = proc.stderr.read().decode('utf-8', 'replace').strip().splitlines()
+                reason = err[-1] if err else "video ended unexpectedly"
+                if frames == 0:
+                    reason = f"Could not play {os.path.basename(video['path'])}: {reason}"
+                self.state.fail(reason)
+            proc.stderr.close()
+            proc.stdout.close()
+
+
 class IPCServer:
-    """Unix socket server for IPC communication"""
+    """Unix socket server: one JSON request per connection, one JSON reply."""
+
     def __init__(self, device, display_state):
         self.device = device
         self.display_state = display_state
@@ -67,7 +302,6 @@ class IPCServer:
 
     def start(self):
         """Start the IPC server in a background thread"""
-        # Remove old socket if it exists
         try:
             os.unlink(self.socket_path)
         except OSError:
@@ -77,118 +311,167 @@ class IPCServer:
         self.server_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.server_socket.bind(self.socket_path)
         os.chmod(self.socket_path, 0o666)  # Allow all users to connect
-        self.server_socket.listen(1)
+        self.server_socket.listen(8)
         self.running = True
-
-        # Start server thread
-        thread = threading.Thread(target=self._server_loop, daemon=True)
-        thread.start()
+        threading.Thread(target=self._server_loop, daemon=True).start()
 
     def _server_loop(self):
-        """Accept and handle client connections"""
         while self.running:
             try:
                 conn, _ = self.server_socket.accept()
-                self._handle_client(conn)
-            except Exception as e:
+            except OSError:
                 if self.running:
-                    print(f"IPC server error: {e}", file=sys.stderr)
+                    time.sleep(0.1)
+                continue
+            threading.Thread(target=self._handle_client, args=(conn,), daemon=True).start()
+
+    @staticmethod
+    def _peer_uid(conn):
+        try:
+            import struct
+            creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i'))
+            return struct.unpack('3i', creds)[1]
+        except (OSError, AttributeError):
+            return None
 
     def _handle_client(self, conn):
-        """Handle a single client request"""
         try:
-            # Receive command (max 10MB for images)
+            conn.settimeout(10)
             data = b''
             while True:
-                chunk = conn.recv(4096)
+                chunk = conn.recv(65536)
                 if not chunk:
                     break
                 data += chunk
-                if len(data) > 10 * 1024 * 1024:  # 10MB limit
-                    break
-
+                if len(data) > 64 * 1024 * 1024:
+                    raise ValueError("request too large")
             if not data:
                 return
-
-            # Parse command
             cmd = json.loads(data.decode('utf-8'))
-            action = cmd.get('action')
-
-            # Execute command
-            response = {'status': 'ok'}
-
-            if action == 'brightness_up':
-                self.device.brightness_up()
-            elif action == 'brightness_down':
-                self.device.brightness_down()
-            elif action == 'monitor':
-                # Switch back to monitor mode
-                self.display_state.set_monitor_mode()
-            elif action == 'image':
-                # Image data is base64 encoded in the command
-                import base64
-                img_data = base64.b64decode(cmd['data'])
-                from io import BytesIO
-                img = Image.open(BytesIO(img_data))
-                framebuffer = rgb_to_framebuffer(img)
-                self.display_state.set_image_mode(framebuffer)
-            elif action == 'solid':
-                color = tuple(cmd['color'])
-                img = Image.new('RGB', (WIDTH, HEIGHT), color=color)
-                framebuffer = rgb_to_framebuffer(img)
-                self.display_state.set_solid_mode(framebuffer)
-            else:
-                response = {'status': 'error', 'message': f'Unknown action: {action}'}
-
-            # Send response
+            response = self._dispatch(cmd, self._peer_uid(conn))
             conn.sendall(json.dumps(response).encode('utf-8'))
-
         except Exception as e:
-            error_response = {'status': 'error', 'message': str(e)}
             try:
-                conn.sendall(json.dumps(error_response).encode('utf-8'))
-            except:
+                conn.sendall(json.dumps({'status': 'error', 'message': str(e)}).encode('utf-8'))
+            except OSError:
                 pass
         finally:
             conn.close()
 
+    def _dispatch(self, cmd, uid):
+        state = self.display_state
+        action = cmd.get('action')
+        if action == 'brightness_up':
+            self.device.brightness_up()
+        elif action == 'brightness_down':
+            self.device.brightness_down()
+        elif action == 'monitor':
+            state.set_monitor_mode()
+        elif action == 'layout':
+            layout = cmd.get('layout')
+            if layout is not None and layout not in LAYOUTS:
+                raise ValueError(f"unknown layout {layout!r}")
+            state.set_layout(layout, cmd.get('extra_watts'), cmd.get('power_max'))
+        elif action == 'image' and cmd.get('resume'):
+            if not state.image_data:
+                raise ValueError("no image to resume")
+            state.set_image_mode(state.image_data, state.image_name, state.image_fit)
+        elif action == 'image':
+            import base64
+            from io import BytesIO
+            fit = cmd.get('fit', 'fill') if cmd.get('fit') in FITS else 'fill'
+            img = Image.open(BytesIO(base64.b64decode(cmd['data'])))
+            state.set_image_mode(rgb_to_framebuffer(fit_image(img, fit)),
+                                 name=cmd.get('name'), fit=fit)
+        elif action == 'solid':
+            color = tuple(int(max(0, min(255, c))) for c in cmd['color'][:3])
+            img = Image.new('RGB', (WIDTH, HEIGHT), color=color)
+            state.set_solid_mode(rgb_to_framebuffer(img), color)
+        elif action == 'video' and cmd.get('resume'):
+            if not state.video:
+                raise ValueError("no video to resume")
+            state.set_video_mode(dict(state.video, uid=uid))
+        elif action == 'video':
+            path = cmd['path']
+            if not os.path.isabs(path):
+                raise ValueError("video path must be absolute")
+            fit = cmd.get('fit', 'fill') if cmd.get('fit') in FITS else 'fill'
+            state.set_video_mode({'path': path, 'fit': fit,
+                                  'fps': max(1, min(30, int(cmd.get('fps', 15)))),
+                                  'uid': uid})
+        elif action == 'status':
+            return {'status': 'ok', **state.status()}
+        elif action == 'preview':
+            import base64
+            from io import BytesIO
+            frame = state.last_frame
+            if not frame:
+                return {'status': 'ok', 'png': None}
+            buf = BytesIO()
+            Image.frombytes('RGB', (WIDTH, HEIGHT), frame, 'raw', 'BGR;16').save(buf, 'PNG')
+            return {'status': 'ok', 'png': base64.b64encode(buf.getvalue()).decode('ascii')}
+        else:
+            raise ValueError(f"unknown action {action!r}")
+        return {'status': 'ok'}
+
     def stop(self):
-        """Stop the IPC server"""
         self.running = False
         if self.server_socket:
             self.server_socket.close()
         try:
             os.unlink(self.socket_path)
-        except:
+        except OSError:
             pass
 
-def send_ipc_command(cmd):
+
+def send_ipc_command(cmd, timeout=10):
     """Send a command to the running service via IPC"""
     try:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
         sock.connect(SOCKET_PATH)
         sock.sendall(json.dumps(cmd).encode('utf-8'))
         sock.shutdown(socket.SHUT_WR)
-
-        # Receive response
         response = b''
         while True:
-            chunk = sock.recv(4096)
+            chunk = sock.recv(65536)
             if not chunk:
                 break
             response += chunk
-
         sock.close()
         return json.loads(response.decode('utf-8'))
-    except FileNotFoundError:
+    except (FileNotFoundError, ConnectionRefusedError):
         return None  # Service not running
     except Exception as e:
         return {'status': 'error', 'message': str(e)}
+
+
+class FakeDevice:
+    """Stand-in for LM360 used with --fake-device (testing without hardware)."""
+    def __init__(self):
+        self.frames = 0
+    def connect(self):
+        return True
+    def send_frame(self, framebuffer):
+        assert len(framebuffer) == FRAME_BYTES
+        self.frames += 1
+    def brightness_up(self):
+        pass
+    def brightness_down(self):
+        pass
+    def init_query(self):
+        pass
+    def disconnect(self):
+        pass
 
 class LM360:
     def __init__(self):
         self.dev = None
         self.interface = 0
+        # Serialises USB writes: the render loop, the video thread and IPC
+        # brightness commands all share the endpoint, and a frame's header and
+        # body must not be interleaved with anything else.
+        self.lock = threading.RLock()
 
     def connect(self):
         self.dev = usb.core.find(idVendor=VENDOR_ID, idProduct=PRODUCT_ID)
@@ -208,15 +491,17 @@ class LM360:
 
     def write(self, data):
         try:
-            return self.dev.write(EP_OUT, data, timeout=5000)
+            with self.lock:
+                return self.dev.write(EP_OUT, data, timeout=5000)
         except Exception as e:
             print(f"Write error: {e}")
             return 0
 
     def send_frame(self, framebuffer):
         """Send a frame to the display"""
-        self.write(FRAME_HEADER)
-        self.write(framebuffer)
+        with self.lock:
+            self.write(FRAME_HEADER)
+            self.write(framebuffer)
 
     def brightness_up(self):
         """Increase brightness"""
@@ -694,28 +979,15 @@ def get_system_info():
     return info
 
 def rgb_to_framebuffer(img):
-    """Convert PIL RGB image to RGB565 framebuffer"""
+    """Convert a PIL image to the panel's little-endian RGB565 framebuffer."""
     if img.mode != 'RGB':
         img = img.convert('RGB')
     if img.size != (WIDTH, HEIGHT):
         img = img.resize((WIDTH, HEIGHT), Image.Resampling.LANCZOS)
-
-    framebuffer = bytearray()
-    pixels = img.load()
-
-    for y in range(HEIGHT):
-        for x in range(WIDTH):
-            r, g, b = pixels[x, y]
-            # Convert to RGB565
-            r5 = (r >> 3) & 0x1F
-            g6 = (g >> 2) & 0x3F
-            b5 = (b >> 3) & 0x1F
-            rgb565 = (r5 << 11) | (g6 << 5) | b5
-            # Append as little-endian
-            framebuffer.append(rgb565 & 0xFF)
-            framebuffer.append((rgb565 >> 8) & 0xFF)
-
-    return bytes(framebuffer)
+    r, g, b = img.split()
+    lo = ImageMath.lambda_eval(lambda c: ((c['g'] & 0x1C) << 3) | (c['b'] >> 3), g=g, b=b)
+    hi = ImageMath.lambda_eval(lambda c: (c['r'] & 0xF8) | (c['g'] >> 5), r=r, g=g)
+    return Image.merge('LA', (lo.convert('L'), hi.convert('L'))).tobytes()
 
 def draw_rounded_rect(draw, xy, radius, fill=None, outline=None, width=1):
     """Draw a rounded rectangle using PIL's built-in method"""
@@ -1083,50 +1355,58 @@ def render_monitor_display(info, fonts, layout='classic', **kw):
 # ============================================================================
 
 def cmd_monitor(device, args):
-    """Display system monitoring continuously"""
-    # Send init command first
+    """Run the display service: render loop, video player and IPC server."""
     device.init_query()
     time.sleep(0.5)
 
     print("Displaying system monitor (Ctrl+C to stop)...\n")
-
-    # Load fonts
     fonts = load_fonts()
 
-    # Create display state
-    display_state = DisplayState()
+    # Saved state (from the desktop app) wins over the command-line defaults,
+    # so choices survive restarts; the flags only seed a fresh install.
+    display_state = DisplayState(layout=args.layout or 'usage',
+                                 extra_watts=args.extra_watts, power_max=args.power_max)
+    display_state.load()
+    player = VideoPlayer(device, display_state)
 
-    # Start IPC server
     ipc_server = IPCServer(device, display_state)
     ipc_server.start()
     print("IPC server started on", SOCKET_PATH)
 
+    frame_count = 0
     try:
-        frame_count = 0
         while True:
-            # Check current display mode
+            display_state.changed.clear()
             mode, data = display_state.get_state()
 
+            if mode == 'video':
+                player.ensure(display_state.video)
+            else:
+                player.stop()
+
             if mode == 'monitor':
-                # Generate and display monitoring frame
                 info = get_system_info()
-                framebuffer = render_monitor_display(
-                    info, fonts, layout=args.layout,
-                    extra_watts=args.extra_watts, power_max=args.power_max)
+                with display_state.lock:
+                    layout = display_state.layout
+                    extra, pmax = display_state.extra_watts, display_state.power_max
+                framebuffer = render_monitor_display(info, fonts, layout=layout,
+                                                     extra_watts=extra, power_max=pmax)
                 device.send_frame(framebuffer)
-
+                display_state.last_frame = framebuffer
                 frame_count += 1
-                print(f"[MONITOR] Frame {frame_count:4d} | CPU: {info['cpu_temp']:5.1f}°C ({info['cpu_percent']:4.1f}%) {info['cpu_freq']:.2f}GHz | GPU: {info['gpu_temp']:5.1f}°C ({info['gpu_util']:4.1f}%) VRAM {info['vram_used']/1024:.0f}/{info['vram_total']/1024:.0f}GB", end='\r')
-            elif mode in ['image', 'solid']:
-                # Display static content
-                if data:
-                    device.send_frame(data)
-                    print(f"[{mode.upper()}] Displaying static content...                                                                ", end='\r')
+                print(f"[MONITOR] Frame {frame_count:4d} | CPU: {info['cpu_temp']:5.1f}°C ({info['cpu_percent']:4.1f}%) {info['cpu_freq']:.2f}GHz | GPU: {info['gpu_temp']:5.1f}°C ({info['gpu_util']:4.1f}%)", end='\r')
+            elif mode in ('image', 'solid') and data:
+                # Re-sent every interval so the panel never falls back to its
+                # built-in screen.
+                device.send_frame(data)
+                display_state.last_frame = data
 
-            time.sleep(args.interval)
+            # Sleep until the next refresh, or wake at once when the mode changes.
+            display_state.changed.wait(args.interval)
     except KeyboardInterrupt:
         print(f"\n\nStopped after {frame_count} frames")
     finally:
+        player.stop()
         ipc_server.stop()
 
 def cmd_image(device, args):
@@ -1224,8 +1504,11 @@ Examples:
     # monitor command
     monitor_parser = subparsers.add_parser('monitor', help='Display system monitoring')
     monitor_parser.add_argument('--interval', type=float, default=2.0, help='Update interval in seconds (default: 2.0)')
-    monitor_parser.add_argument('--layout', choices=['classic', 'usage'], default='classic',
-                                help='classic: Windows-style temps; usage: CPU/RAM/GPU/power dashboard')
+    monitor_parser.add_argument('--layout', choices=['classic', 'usage'], default=None,
+                                help='initial layout: usage (CPU/RAM/GPU/power dashboard, default) '
+                                     'or classic (Windows-style temps). A layout chosen in the '
+                                     'desktop app is remembered and takes precedence.')
+    monitor_parser.add_argument('--fake-device', action='store_true', help=argparse.SUPPRESS)
     monitor_parser.add_argument('--extra-watts', type=float, default=0.0,
                                 help='usage layout: watts added to measured CPU+GPU power to '
                                      'estimate whole-system draw (default: 0)')
@@ -1271,6 +1554,8 @@ Examples:
             else:
                 print("✗ Failed to switch to monitoring mode")
                 sys.exit(1)
+    elif args.command == 'monitor' and getattr(args, 'fake_device', False):
+        device = FakeDevice()
     elif args.command == 'monitor' and not service_running:
         # Starting monitor service directly (not via IPC)
         device = LM360()
