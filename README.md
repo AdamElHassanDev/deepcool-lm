@@ -168,6 +168,7 @@ deepcool-lm monitor                      # switch back to the stats dashboard
 deepcool-lm image ~/Pictures/photo.jpg   # show an image
 deepcool-lm solid --color 0 0 0          # solid colour (black = screen "off")
 deepcool-lm brightness up                # or: down
+deepcool-lm invert on                    # colour negative of everything (off / toggle)
 ```
 
 `deepcool-lm monitor` also accepts `--interval` (seconds between updates), `--layout usage|classic`, `--extra-watts` and `--power-max`. A layout saved from the app takes precedence over `--layout`.

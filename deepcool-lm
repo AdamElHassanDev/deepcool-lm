@@ -83,6 +83,7 @@ class DisplayState:
         self.error = None
         self.last_frame = None          # last RGB565 frame sent, for previews
         self.last_info = None           # last sensor readings, for the app
+        self.invert = False             # show every frame as a colour negative
 
     # -- persistence -------------------------------------------------------
     def _path(self, name):
@@ -106,6 +107,7 @@ class DisplayState:
             self.slide_transition = saved.get('slide_transition', 'fade')
             self.slide_fit = saved.get('slide_fit', 'fill')
             self.video = saved.get('video')
+            self.invert = bool(saved.get('invert', False))
             try:
                 with open(self._path('slides.rgb565'), 'rb') as f:
                     blob = f.read()
@@ -143,7 +145,7 @@ class DisplayState:
                     'color': list(self.color), 'slide_names': self.slide_names,
                     'slide_interval': self.slide_interval,
                     'slide_transition': self.slide_transition, 'slide_fit': self.slide_fit,
-                    'video': self.video,
+                    'video': self.video, 'invert': self.invert,
                 }, f, indent=2)
             os.replace(tmp, self._path('state.json'))
         except OSError:
@@ -195,6 +197,17 @@ class DisplayState:
             kw['widgets'] = widgets
         self._set(clear_error=False, **kw)
 
+    def set_invert(self, enabled):
+        self._set(clear_error=False, invert=bool(enabled))
+
+    def send(self, device, frame):
+        """Send a frame to the panel, applying display-wide effects. The frame
+        actually sent is kept as last_frame so previews match the panel."""
+        if self.invert:
+            frame = invert_framebuffer(frame)
+        device.send_frame(frame)
+        self.last_frame = frame
+
     def fail(self, message):
         """Fall back to the monitor and remember why (shown by `status`)."""
         with self.lock:
@@ -216,7 +229,8 @@ class DisplayState:
                 'slides': {'count': len(self.slides), 'names': self.slide_names,
                            'interval': self.slide_interval,
                            'transition': self.slide_transition, 'fit': self.slide_fit},
-                'video': self.video, 'error': self.error, 'info': self.last_info,
+                'video': self.video, 'invert': self.invert,
+                'error': self.error, 'info': self.last_info,
             }
 
 
@@ -337,8 +351,7 @@ class VideoPlayer:
         overflow = [False]
 
         def show(frame):
-            self.device.send_frame(frame)
-            self.state.last_frame = frame
+            self.state.send(self.device, frame)
             clock['next'] += interval
             delay = clock['next'] - time.monotonic()
             if delay > 0:
@@ -411,8 +424,7 @@ class SlideshowPlayer:
         self.current = None
 
     def _send(self, frame):
-        self.device.send_frame(frame)
-        self.state.last_frame = frame
+        self.state.send(self.device, frame)
 
     def _run(self, slides, interval, transition, stop):
         if not slides:
@@ -588,6 +600,9 @@ class IPCServer:
             state.set_video_mode({'path': path, 'fit': fit,
                                   'fps': max(1, min(30, int(cmd.get('fps', 15)))),
                                   'start': start, 'end': end, 'uid': uid})
+        elif action == 'invert':
+            state.set_invert(cmd.get('enabled', not state.invert))
+            return {'status': 'ok', 'invert': state.invert}
         elif action == 'status':
             return {'status': 'ok', **state.status()}
         elif action == 'preview':
@@ -1176,6 +1191,13 @@ def rgb_to_framebuffer(img):
     hi = ImageMath.lambda_eval(lambda c: (c['r'] & 0xF8) | (c['g'] >> 5), r=r, g=g)
     return Image.merge('LA', (lo.convert('L'), hi.convert('L'))).tobytes()
 
+# Flipping every bit of an RGB565 pixel maps each channel c to max - c, so a
+# byte-wise 255 - b gives an exact colour negative (black <-> white).
+INVERT_TABLE = bytes(range(255, -1, -1))
+
+def invert_framebuffer(framebuffer):
+    return framebuffer.translate(INVERT_TABLE)
+
 def draw_rounded_rect(draw, xy, radius, fill=None, outline=None, width=1):
     """Draw a rounded rectangle using PIL's built-in method"""
     draw.rounded_rectangle(xy, radius=radius, fill=fill, outline=outline, width=width)
@@ -1749,15 +1771,13 @@ def cmd_monitor(device, args):
                     with display_state.lock:
                         display_state.error = f"Layout could not be drawn: {e}"
                     framebuffer = render_monitor_display(info, fonts, layout='usage')
-                device.send_frame(framebuffer)
-                display_state.last_frame = framebuffer
+                display_state.send(device, framebuffer)
                 frame_count += 1
                 print(f"[MONITOR] Frame {frame_count:4d} | CPU: {info['cpu_temp']:5.1f}°C ({info['cpu_percent']:4.1f}%) {info['cpu_freq']:.2f}GHz | GPU: {info['gpu_temp']:5.1f}°C ({info['gpu_util']:4.1f}%)", end='\r')
             elif mode == 'solid' and data:
                 # Re-sent every interval so the panel never falls back to its
                 # built-in screen.
-                device.send_frame(data)
-                display_state.last_frame = data
+                display_state.send(device, data)
 
             # Sleep until the next refresh, or wake at once when the mode changes.
             display_state.changed.wait(args.interval)
@@ -1887,10 +1907,27 @@ Examples:
     brightness_parser = subparsers.add_parser('brightness', help='Adjust brightness')
     brightness_parser.add_argument('direction', choices=['up', 'down'], help='Increase or decrease')
 
+    # invert command (a persistent service setting, so it needs the service)
+    invert_parser = subparsers.add_parser('invert', help='Show the display as a colour negative')
+    invert_parser.add_argument('state', choices=['on', 'off', 'toggle'], nargs='?', default='toggle',
+                               help='on, off or toggle (default: toggle)')
+
     args = parser.parse_args()
 
     if not args.command:
         parser.print_help()
+        sys.exit(1)
+
+    if args.command == 'invert':
+        cmd = {'action': 'invert'}
+        if args.state != 'toggle':
+            cmd['enabled'] = args.state == 'on'
+        response = send_ipc_command(cmd)
+        if response and response.get('status') == 'ok':
+            print(f"✓ Inverted colours {'on' if response.get('invert') else 'off'}")
+            sys.exit(0)
+        print("✗ " + (response.get('message', 'Unknown error') if response else
+                      "The deepcool-lm service isn't running"))
         sys.exit(1)
 
     # For commands that can use IPC, try that first

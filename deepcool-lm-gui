@@ -238,6 +238,7 @@ CSS = """
 .brightness-box {
   background: alpha(@window_fg_color, .06); border-radius: 99px; padding: 4px;
 }
+.invert-box { padding: 6px 8px 6px 14px; }
 .palette-row button { padding: 4px 10px; }
 .hint { font-size: 12px; opacity: .55; }
 .credit { font-size: 11px; letter-spacing: .4px; opacity: .38; }
@@ -831,6 +832,17 @@ class Window(Adw.ApplicationWindow):
         bright.append(up)
         inner.append(bright)
 
+        invert = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER,
+                         tooltip_text='Show everything on the cooler as a colour negative')
+        invert.add_css_class('brightness-box')
+        invert.add_css_class('invert-box')
+        invert.append(Gtk.Image.new_from_icon_name('applications-graphics-symbolic'))
+        invert.append(Gtk.Label(label='Invert Colours'))
+        self.invert_switch = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.invert_switch.connect('notify::active', self._invert_toggled)
+        invert.append(self.invert_switch)
+        inner.append(invert)
+
         hint = Gtk.Label(label='Tip: drop an image or video anywhere on this window.')
         hint.add_css_class('hint')
         hint.set_wrap(True)
@@ -843,6 +855,11 @@ class Window(Adw.ApplicationWindow):
         credit.set_margin_bottom(18)
         side.append(credit)
         return side
+
+    def _invert_toggled(self, sw, _p):
+        if getattr(self, '_syncing', False):
+            return
+        ipc({'action': 'invert', 'enabled': sw.get_active()}, self._result)
 
     @staticmethod
     def _scroll_page(child):
@@ -1585,6 +1602,9 @@ class Window(Adw.ApplicationWindow):
 
         self._syncing = True
         try:
+            # Synced on every poll so a change made from the CLI shows up here.
+            if self.invert_switch.get_active() != bool(st.get('invert')):
+                self.invert_switch.set_active(bool(st.get('invert')))
             if first:
                 self.cards[mode if mode in self.cards else 'monitor'].set_active(True)
                 self.layout_toggle.set_active_name(st['layout'])
