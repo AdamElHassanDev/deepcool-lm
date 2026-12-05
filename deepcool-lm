@@ -14,6 +14,8 @@ import json
 import os
 import subprocess
 import threading
+import glob
+import math
 from PIL import Image, ImageDraw, ImageFont
 
 VENDOR_ID = 0x3633
@@ -439,6 +441,105 @@ def read_nvidia_gpu():
     """
     return _read_nvidia_nvml() or _read_nvidia_smi()
 
+def _read_sysfs_int(path):
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+_amd_gpu_dev = None  # None = not yet probed, False = none found, str = device dir
+
+def _amd_gpu_device():
+    """Return the sysfs device dir of the discrete AMD GPU (the card with the
+    most VRAM, so an idle iGPU is never picked), or None. Probed once."""
+    global _amd_gpu_dev
+    if _amd_gpu_dev is None:
+        best, best_vram = False, 0
+        for dev in glob.glob('/sys/class/drm/card[0-9]*/device'):
+            if '-' in os.path.basename(os.path.dirname(dev)):
+                continue  # connector entries like card0-DP-1
+            vram = _read_sysfs_int(os.path.join(dev, 'mem_info_vram_total'))
+            if vram and vram > best_vram:
+                best, best_vram = dev, vram
+        _amd_gpu_dev = best
+    return _amd_gpu_dev or None
+
+def read_amd_gpu():
+    """Read discrete AMD GPU stats from sysfs (amdgpu driver).
+
+    Returns {temp, util, mem_used, mem_total, power} (memory in MiB, power in
+    watts, temp/power None if unavailable), or None if no AMD GPU is found.
+    """
+    dev = _amd_gpu_device()
+    if not dev:
+        return None
+    util = _read_sysfs_int(os.path.join(dev, 'gpu_busy_percent'))
+    used = _read_sysfs_int(os.path.join(dev, 'mem_info_vram_used'))
+    total = _read_sysfs_int(os.path.join(dev, 'mem_info_vram_total'))
+    temp = power = None
+    for hw in glob.glob(os.path.join(dev, 'hwmon', 'hwmon*')):
+        t = _read_sysfs_int(os.path.join(hw, 'temp1_input'))
+        if t is not None:
+            temp = t / 1000
+        p = _read_sysfs_int(os.path.join(hw, 'power1_average'))
+        if p is None:
+            p = _read_sysfs_int(os.path.join(hw, 'power1_input'))
+        if p is not None:
+            power = p / 1_000_000
+    return {
+        'temp': temp,
+        'util': float(util or 0),
+        'mem_used': (used or 0) / (1024 * 1024),
+        'mem_total': (total or 0) / (1024 * 1024),
+        'power': power,
+    }
+
+def _read_nvidia_power():
+    """Return NVIDIA board power in watts via NVML, or None."""
+    handles = _nvml_handles()
+    if not handles:
+        return None
+    try:
+        import pynvml
+        return sum(pynvml.nvmlDeviceGetPowerUsage(h) for h in handles) / 1000
+    except Exception:
+        return None
+
+class RaplMeter:
+    """CPU package power from the RAPL powercap energy counter (Intel, and AMD
+    Zen via the same interface). energy_uj is root-only; returns None until two
+    samples exist or if the counter is unreadable."""
+    def __init__(self):
+        self.path = None
+        self.max_range = None
+        for zone in sorted(glob.glob('/sys/class/powercap/intel-rapl:[0-9]*')):
+            if ':' in os.path.basename(zone).split('intel-rapl:', 1)[1]:
+                continue  # sub-zones (core/uncore); we want the package
+            self.path = os.path.join(zone, 'energy_uj')
+            self.max_range = _read_sysfs_int(os.path.join(zone, 'max_energy_range_uj'))
+            break
+        self.last = None
+
+    def read_watts(self):
+        if not self.path:
+            return None
+        energy = _read_sysfs_int(self.path)
+        now = time.monotonic()
+        if energy is None:
+            return None
+        prev, self.last = self.last, (energy, now)
+        if prev is None or now <= prev[1]:
+            return None
+        delta = energy - prev[0]
+        if delta < 0:
+            if not self.max_range:
+                return None
+            delta += self.max_range
+        return delta / 1_000_000 / (now - prev[1])
+
+_rapl = None
+
 _core_ids_cache = None
 
 def read_core_ids():
@@ -520,6 +621,12 @@ def get_system_info():
         'gpu_util': 0.0,      # GPU utilization %
         'vram_used': 0.0,     # MiB
         'vram_total': 0.0,    # MiB
+        'gpu_present': False,
+        'ram_percent': 0.0,
+        'ram_used': 0.0,      # GiB
+        'ram_total': 0.0,     # GiB
+        'cpu_power': None,    # W (RAPL package), None if unavailable
+        'gpu_power': None,    # W (board power), None if unavailable
     }
 
     # CPU temperature
@@ -540,11 +647,38 @@ def get_system_info():
             info['gpu_util'] = round(nv['util'], 1)
             info['vram_used'] = nv['mem_used']
             info['vram_total'] = nv['mem_total']
+            info['gpu_present'] = True
+            info['gpu_power'] = _read_nvidia_power()
         else:
-            gpu_temp = read_psutil_gpu_temp(temps)
+            amd = read_amd_gpu()
+            if amd is not None:
+                info['gpu_present'] = True
+                info['gpu_util'] = round(amd['util'], 1)
+                info['vram_used'] = amd['mem_used']
+                info['vram_total'] = amd['mem_total']
+                info['gpu_power'] = amd['power']
+            gpu_temp = amd['temp'] if amd and amd['temp'] is not None else read_psutil_gpu_temp(temps)
             if gpu_temp is not None:
                 info['gpu_temp'] = round(gpu_temp, 1)
     except:
+        pass
+
+    # RAM
+    try:
+        vm = psutil.virtual_memory()
+        info['ram_percent'] = round(vm.percent, 1)
+        info['ram_used'] = (vm.total - vm.available) / 1024 ** 3
+        info['ram_total'] = vm.total / 1024 ** 3
+    except Exception:
+        pass
+
+    # CPU package power (needs root; first frame has no delta yet)
+    global _rapl
+    try:
+        if _rapl is None:
+            _rapl = RaplMeter()
+        info['cpu_power'] = _rapl.read_watts()
+    except Exception:
         pass
 
     # CPU usage (overall + per physical core) and frequency
@@ -716,7 +850,232 @@ def render_monitor_image(info, fonts):
 
     return img
 
-def render_monitor_display(info, fonts):
+_usage_font_cache = {}
+
+def _find_family_font(family, style):
+    """Return a font file for `family` in `style` via fc-match, or None if the
+    family isn't installed (fc-match otherwise silently substitutes)."""
+    try:
+        out = subprocess.run(['fc-match', '-f', '%{family}|%{file}', f'{family}:style={style}'],
+                             capture_output=True, text=True, timeout=2)
+        fam, _, path = out.stdout.partition('|')
+        if out.returncode == 0 and family.lower() in fam.lower() and os.path.exists(path):
+            return path
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+def load_usage_fonts(ss):
+    """Fonts for the usage dashboard at supersample scale `ss`. Prefers
+    Montserrat (geometric numerals) and falls back to DejaVu Sans."""
+    if ss in _usage_font_cache:
+        return _usage_font_cache[ss]
+    num = _find_family_font('Montserrat', 'SemiBold')
+    txt = _find_family_font('Montserrat', 'Medium')
+    if not (num and txt):
+        num = _find_font_file(bold=True)
+        txt = _find_font_file(bold=False)
+    sizes = {'ring': 48, 'ring_small': 40, 'ring_unit': 17, 'ring_label': 13, 'ring_sub': 13,
+             'temp': 15, 'card': 25, 'card_small': 20, 'unit': 12, 'label': 10, 'small': 9}
+    try:
+        fonts = {k: ImageFont.truetype(num if k in ('ring', 'ring_small', 'temp', 'card', 'card_small') else txt, v * ss)
+                 for k, v in sizes.items()}
+    except (OSError, TypeError):
+        d = ImageFont.load_default()
+        fonts = {k: d for k in sizes}
+    _usage_font_cache[ss] = fonts
+    return fonts
+
+def _lerp(a, b, t):
+    return tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+
+def render_usage_image(info, fonts=None, extra_watts=0.0, power_max=750.0):
+    """Render the usage dashboard: CPU and GPU ring gauges over RAM and power
+    cards. Drawn at 3x and downsampled so arcs and text are anti-aliased."""
+    from PIL import ImageFilter, ImageChops
+
+    SS = 3
+    W, H = WIDTH * SS, HEIGHT * SS
+    F = load_usage_fonts(SS)
+
+    BG = (5, 6, 9)
+    TRACK = (24, 27, 34)
+    TICK = (40, 44, 54)
+    TEXT = (240, 242, 246)
+    MUTED = (122, 128, 142)
+    DIM = (78, 83, 96)
+    CARD = (13, 15, 20)
+    BORDER = (30, 34, 43)
+    CPU_G = ((0, 220, 255), (70, 110, 255))
+    GPU_G = ((255, 196, 60), (255, 84, 112))
+    RAM_G = ((160, 110, 255), (236, 92, 214))
+    PWR_G = ((120, 236, 140), (255, 170, 40))
+
+    def s(v):
+        return round(v * SS)
+
+    img = Image.new('RGB', (W, H), BG)
+    glow = Image.new('RGB', (W, H), (0, 0, 0))
+    d = ImageDraw.Draw(img)
+    g = ImageDraw.Draw(glow)
+
+    def tsize(text, font):
+        l, t, r, b = d.textbbox((0, 0), text, font=font)
+        return r - l, b - t, l, t
+
+    def text(x, y, txt, font, fill, anchor='l'):
+        """Draw with the visible top at y; x is left/centre/right edge."""
+        w, _, l, t = tsize(txt, font)
+        if anchor == 'c':
+            x -= w / 2
+        elif anchor == 'r':
+            x -= w
+        d.text((x - l, y - t), txt, font=font, fill=fill)
+        return w
+
+    def digit_h(font):
+        _, t, _, b = d.textbbox((0, 0), "0", font=font)
+        return b - t, t
+
+    def value_text(x, y, value, unit, vfont, ufont, anchor='l', gap=2):
+        """Number with a small trailing unit, both sharing the digit baseline."""
+        vw, _, vl, _ = tsize(value, vfont)
+        uw = tsize(unit, ufont)[0] if unit else 0
+        total = vw + (s(gap) + uw if unit else 0)
+        if anchor == 'c':
+            x -= total / 2
+        dh, dt = digit_h(vfont)
+        d.text((x - vl, y - dt), value, font=vfont, fill=TEXT)
+        if unit:
+            uh, ut = digit_h(ufont)
+            ul = tsize(unit, ufont)[2]
+            d.text((x + vw + s(gap) - ul, y + dh - uh - ut), unit, font=ufont, fill=MUTED)
+
+    def gradient_arc(draw, box, start, end, width, colors, span=None):
+        """Arc from start->end degrees with round caps. Colour runs across
+        colors over `span` degrees from start (default: the drawn arc), so a
+        partial fill shows only the matching part of the gradient."""
+        if end - start < 0.5:
+            return
+        span = span or (end - start)
+        steps = max(2, int((end - start) / 1.5))
+        cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+        r = (box[2] - box[0]) / 2 - width / 2
+        for i in range(steps):
+            a0 = start + (end - start) * i / steps
+            a1 = start + (end - start) * (i + 1) / steps + 0.6
+            draw.arc(box, a0, a1, fill=_lerp(*colors, (a0 - start) / span), width=width)
+        for ang, col in ((start, colors[0]), (end, _lerp(*colors, min(1.0, (end - start) / span)))):
+            px = cx + r * math.cos(math.radians(ang))
+            py = cy + r * math.sin(math.radians(ang))
+            draw.ellipse([px - width / 2, py - width / 2, px + width / 2, py + width / 2], fill=col)
+
+    def ring(cx, cy, label, pct, colors, sub, temp):
+        R, stroke = 66, 10
+        A0, SWEEP = 135, 270
+        box = [s(cx - R), s(cy - R), s(cx + R), s(cy + R)]
+        # Ticks just outside the ring, every 10%.
+        for i in range(11):
+            ang = math.radians(A0 + SWEEP * i / 10)
+            r0, r1 = R + 3, R + (6 if i % 5 == 0 else 4.5)
+            lit = pct is not None and pct >= i * 10 and pct > 0
+            d.line([(s(cx + r0 * math.cos(ang)), s(cy + r0 * math.sin(ang))),
+                    (s(cx + r1 * math.cos(ang)), s(cy + r1 * math.sin(ang)))],
+                   fill=_lerp(*colors, i / 10) if lit else TICK, width=s(1))
+        gradient_arc(d, box, A0, A0 + SWEEP, s(stroke), (TRACK, TRACK))
+        if pct is not None and pct > 0:
+            end = A0 + SWEEP * max(0.01, min(pct, 100) / 100)
+            gradient_arc(d, box, A0, end, s(stroke), colors, SWEEP)
+            gradient_arc(g, box, A0, end, s(stroke + 4), colors, SWEEP)
+
+        text(s(cx), s(cy - 41), label, F['ring_label'], MUTED, 'c')
+        value = "--" if pct is None else f"{pct:.0f}"
+        unit = "" if pct is None else "%"
+        vfont = F['ring']
+        if tsize(value, vfont)[0] + s(2) + tsize(unit, F['ring_unit'])[0] > s(2 * (R - stroke) - 14):
+            vfont = F['ring_small']
+        value_text(s(cx), s(cy - 22), value, unit, vfont, F['ring_unit'], 'c')
+        if sub:
+            text(s(cx), s(cy + 20), sub, F['ring_sub'], MUTED, 'c')
+        if temp:
+            col = get_temp_color(temp)
+            label_t = f"{temp:.0f}°C"
+            tw = tsize(label_t, F['temp'])[0]
+            x0 = s(cx) - (tw + s(11)) / 2
+            th, _ = digit_h(F['temp'])
+            d.ellipse([x0, s(cy + 50) + th / 2 - s(3.5), x0 + s(7), s(cy + 50) + th / 2 + s(3.5)], fill=col)
+            text(x0 + s(11), s(cy + 50), label_t, F['temp'], TEXT)
+
+    def card(box, label, right, value, unit, frac, colors, side=()):
+        x0, y0, x1, y1 = [s(v) for v in box]
+        d.rounded_rectangle([x0, y0, x1, y1], radius=s(12), fill=CARD, outline=BORDER, width=s(1))
+        pad = s(12)
+        text(x0 + pad, y0 + s(11), label, F['label'], MUTED)
+        if right:
+            text(x1 - pad, y0 + s(12), right, F['small'], DIM, 'r')
+        # Shrink the number if it would run into the side lines.
+        side_w = max((tsize(t, F['small'])[0] for t in side), default=0)
+        avail = (x1 - x0) - 2 * pad - (side_w + s(6) if side else 0)
+        vfont = F['card']
+        if tsize(value, vfont)[0] + s(3) + tsize(unit, F['unit'])[0] > avail:
+            vfont = F['card_small']
+        value_text(x0 + pad, y0 + s(27), value, unit, vfont, F['unit'], gap=3)
+        for i, line in enumerate(side):
+            text(x1 - pad, y0 + s(29 + 12 * i), line, F['small'], MUTED, 'r')
+        by0, by1 = y1 - s(15), y1 - s(10)
+        bx0, bx1 = x0 + pad, x1 - pad
+        d.rounded_rectangle([bx0, by0, bx1, by1], radius=s(3), fill=TRACK)
+        if frac:
+            fx = bx0 + (bx1 - bx0) * max(0.0, min(frac, 1.0))
+            fx = max(fx, bx0 + (by1 - by0))
+            bar = Image.new('RGB', (int(fx - bx0) + 1, by1 - by0))
+            bd = ImageDraw.Draw(bar)
+            for x in range(bar.width):
+                bd.line([(x, 0), (x, bar.height)],
+                        fill=_lerp(*colors, x / max(1, bx1 - bx0)))
+            mask = Image.new('L', bar.size, 0)
+            ImageDraw.Draw(mask).rounded_rectangle([0, 0, bar.width - 1, bar.height - 1],
+                                                   radius=s(3), fill=255)
+            img.paste(bar, (int(bx0), by0), mask)
+            glow.paste(bar, (int(bx0), by0), mask)
+
+    # Top: CPU and GPU rings.
+    cpu_freq = f"{info['cpu_freq']:.2f} GHz" if info.get('cpu_freq') else None
+    ring(80, 76, "CPU", info['cpu_percent'], CPU_G, cpu_freq, info.get('cpu_temp'))
+    if info.get('gpu_present'):
+        vram = (f"{info['vram_used'] / 1024:.1f} / {info['vram_total'] / 1024:.0f} GB"
+                if info.get('vram_total') else None)
+        ring(240, 76, "GPU", info['gpu_util'], GPU_G, vram, info.get('gpu_temp'))
+    else:
+        ring(240, 76, "GPU", None, GPU_G, "not detected", None)
+
+    # Bottom: memory and power cards.
+    ram = info.get('ram_percent', 0.0)
+    card((8, 160, 156, 232), "MEMORY", f"{ram:.0f}%",
+         f"{info.get('ram_used', 0):.1f}", f"/ {info.get('ram_total', 0):.0f} GB",
+         ram / 100, RAM_G)
+
+    cpu_w, gpu_w = info.get('cpu_power'), info.get('gpu_power')
+    parts = [w for w in (cpu_w, gpu_w) if w is not None]
+    if parts:
+        total = sum(parts) + extra_watts
+        side = [f"{n} {w:.0f}W" for n, w in (("CPU", cpu_w), ("GPU", gpu_w))
+                if w is not None]
+        card((164, 160, 312, 232), "POWER", f"+{extra_watts:.0f} est" if extra_watts else None,
+             f"{total:.0f}", "W", total / power_max if power_max else None, PWR_G, side)
+    else:
+        card((164, 160, 312, 232), "POWER", "no sensor", "--", "W", None, PWR_G)
+
+    # Soft bloom under the lit arcs and bars.
+    glow = glow.filter(ImageFilter.GaussianBlur(s(5)))
+    glow = Image.eval(glow, lambda v: v * 0.55)
+    img = ImageChops.add(img, glow)
+
+    return img.resize((WIDTH, HEIGHT), Image.Resampling.LANCZOS)
+
+def render_monitor_display(info, fonts, layout='classic', **kw):
+    if layout == 'usage':
+        return rgb_to_framebuffer(render_usage_image(info, fonts, **kw))
     return rgb_to_framebuffer(render_monitor_image(info, fonts))
 
 # ============================================================================
@@ -751,7 +1110,9 @@ def cmd_monitor(device, args):
             if mode == 'monitor':
                 # Generate and display monitoring frame
                 info = get_system_info()
-                framebuffer = render_monitor_display(info, fonts)
+                framebuffer = render_monitor_display(
+                    info, fonts, layout=args.layout,
+                    extra_watts=args.extra_watts, power_max=args.power_max)
                 device.send_frame(framebuffer)
 
                 frame_count += 1
@@ -850,6 +1211,7 @@ def main():
 Examples:
   sudo deepcool-lm monitor                  # Display live system monitoring (or switch back to it)
   sudo deepcool-lm monitor --interval 1     # Update every second
+  sudo deepcool-lm monitor --layout usage   # CPU / RAM / GPU / power dashboard
   sudo deepcool-lm image photo.jpg          # Display custom image
   sudo deepcool-lm solid --color 255 0 0    # Display red screen
   sudo deepcool-lm brightness up            # Increase brightness
@@ -862,6 +1224,13 @@ Examples:
     # monitor command
     monitor_parser = subparsers.add_parser('monitor', help='Display system monitoring')
     monitor_parser.add_argument('--interval', type=float, default=2.0, help='Update interval in seconds (default: 2.0)')
+    monitor_parser.add_argument('--layout', choices=['classic', 'usage'], default='classic',
+                                help='classic: Windows-style temps; usage: CPU/RAM/GPU/power dashboard')
+    monitor_parser.add_argument('--extra-watts', type=float, default=0.0,
+                                help='usage layout: watts added to measured CPU+GPU power to '
+                                     'estimate whole-system draw (default: 0)')
+    monitor_parser.add_argument('--power-max', type=float, default=750.0,
+                                help='usage layout: watts at which the power bar is full (default: 750)')
 
     # image command
     image_parser = subparsers.add_parser('image', help='Display custom image')
