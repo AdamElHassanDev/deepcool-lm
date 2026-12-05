@@ -24,7 +24,7 @@ A Linux service, CLI and desktop app for **Deepcool LM series AIO coolers** with
 ## Installation
 
 ```bash
-git clone https://github.com/adamelhassan/deepcool-lm.git
+git clone https://github.com/AdamElHassanDev/deepcool-lm.git
 cd deepcool-lm
 sudo ./install.sh        # or: sudo ./install.sh -y  to accept the defaults
 ```

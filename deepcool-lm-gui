@@ -1626,7 +1626,10 @@ class Window(Adw.ApplicationWindow):
 
 class App(Adw.Application):
     def __init__(self):
-        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        flags = Gio.ApplicationFlags.DEFAULT_FLAGS
+        if os.environ.get('DEEPCOOL_LM_GUI_SCREENSHOT'):
+            flags |= Gio.ApplicationFlags.NON_UNIQUE  # don't hand off to a running window
+        super().__init__(application_id=APP_ID, flags=flags)
 
     def do_startup(self):
         Adw.Application.do_startup(self)

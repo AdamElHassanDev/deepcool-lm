@@ -1,11 +1,11 @@
-# Maintainer: Adam El-Hassan <adamelhassan@users.noreply.github.com>
+# Maintainer: Adam El-Hassan <268242640+AdamElHassanDev@users.noreply.github.com>
 # Based on deepcool-lm by dlock (https://github.com/daedlock/deepcool-lm)
 pkgname=deepcool-lm
 pkgver=2.0.0
 pkgrel=1
 pkgdesc="Service, CLI and desktop app for Deepcool LM series AIO cooler displays (tested on LM360)"
 arch=('any')
-url="https://github.com/adamelhassan/deepcool-lm"
+url="https://github.com/AdamElHassanDev/deepcool-lm"
 license=('MIT')
 depends=(
     'python'
