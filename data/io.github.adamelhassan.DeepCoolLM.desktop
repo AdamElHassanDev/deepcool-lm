@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=DeepCool LM
+GenericName=Cooler Display
+Comment=Show system stats, images and videos on your Deepcool LM cooler display
+Exec=deepcool-lm-gui
+Icon=io.github.adamelhassan.DeepCoolLM
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=deepcool;cooler;aio;lcd;lm360;monitor;
+StartupNotify=true
+StartupWMClass=io.github.adamelhassan.DeepCoolLM

@@ -1,0 +1,1714 @@
+#!/usr/bin/env python3
+"""
+DeepCool LM — desktop app for the Deepcool LM series LCD.
+
+Talks to the `deepcool-lm` service over its Unix socket, so it runs as a
+normal user. Lets you show system stats (with a drag-and-drop layout editor),
+a slideshow of images, a trimmed video loop or a solid colour, with a live
+mirror of what the cooler is showing.
+"""
+import base64
+import importlib.machinery
+import importlib.util
+import io
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+import gi
+gi.require_version('Gtk', '4.0')
+gi.require_version('Adw', '1')
+gi.require_foreign('cairo')
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+import cairo  # noqa: E402
+from PIL import Image  # noqa: E402
+
+APP_ID = 'io.github.adamelhassan.DeepCoolLM'
+APP_VERSION = '2.0.0'
+AUTHOR = 'Adam El-Hassan'
+CONFIG_PATH = os.path.join(GLib.get_user_config_dir(), 'deepcool-lm', 'gui.json')
+IMAGE_EXT = ('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif', '.tif', '.tiff')
+VIDEO_EXT = ('.mp4', '.mkv', '.webm', '.mov', '.avi', '.m4v', '.gif')
+
+
+# ---------------------------------------------------------------------------
+# Driver module (renderer + IPC client) — loaded from the installed script
+# ---------------------------------------------------------------------------
+
+def load_driver():
+    here = os.path.dirname(os.path.realpath(__file__))
+    candidates = [os.environ.get('DEEPCOOL_LM_DRIVER'), os.path.join(here, 'deepcool-lm'),
+                  '/usr/local/bin/deepcool-lm', '/usr/bin/deepcool-lm']
+    for path in filter(None, candidates):
+        if os.path.isfile(path):
+            loader = importlib.machinery.SourceFileLoader('deepcool_lm', path)
+            spec = importlib.util.spec_from_loader('deepcool_lm', loader)
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            return mod
+    raise SystemExit("deepcool-lm driver not found (install it or set DEEPCOOL_LM_DRIVER)")
+
+
+dl = load_driver()
+W, H = dl.WIDTH, dl.HEIGHT
+
+
+def run_async(fn, callback=None, *args):
+    """Run fn(*args) on a worker thread and deliver its result on the GTK
+    main loop. Exceptions are delivered as {'status': 'error'} dicts."""
+    def work():
+        try:
+            result = fn(*args)
+        except Exception as e:  # noqa: BLE001 - surfaced to the user as a toast
+            result = {'status': 'error', 'message': str(e)}
+        if callback:
+            GLib.idle_add(lambda: (callback(result), False)[1])
+    threading.Thread(target=work, daemon=True).start()
+
+
+def ipc(cmd, callback=None):
+    run_async(dl.send_ipc_command, callback, cmd)
+
+
+def pil_to_texture(img):
+    buf = io.BytesIO()
+    img.save(buf, 'PNG')
+    return Gdk.Texture.new_from_bytes(GLib.Bytes.new(buf.getvalue()))
+
+
+def pil_to_surface(img):
+    img = img.convert('RGBA')
+    data = bytearray(img.tobytes('raw', 'BGRa'))
+    return cairo.ImageSurface.create_for_data(data, cairo.FORMAT_ARGB32, img.width,
+                                              img.height, img.width * 4)
+
+
+def fmt_time(t):
+    m, s = divmod(max(0.0, t), 60)
+    return f"{int(m)}:{s:04.1f}"
+
+
+def load_config():
+    try:
+        with open(CONFIG_PATH) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(cfg):
+    try:
+        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+        with open(CONFIG_PATH, 'w') as f:
+            json.dump(cfg, f, indent=2)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Layout editor geometry (pure functions, unit-testable)
+# ---------------------------------------------------------------------------
+
+SNAP = 4
+
+
+def snap(v, step=SNAP):
+    return int(round(v / step) * step)
+
+
+def hit_test(widgets, x, y, handle=7):
+    """Topmost widget under panel point (x, y) and which part was hit:
+    'nw' | 'ne' | 'sw' | 'se' for corner handles, 'move' for the body."""
+    for i in range(len(widgets) - 1, -1, -1):
+        w = widgets[i]
+        x0, y0, x1, y1 = w['x'], w['y'], w['x'] + w['w'], w['y'] + w['h']
+        for part, (cx, cy) in (('se', (x1, y1)), ('sw', (x0, y1)),
+                               ('ne', (x1, y0)), ('nw', (x0, y0))):
+            if abs(x - cx) <= handle and abs(y - cy) <= handle:
+                return i, part
+        if x0 <= x <= x1 and y0 <= y <= y1:
+            return i, 'move'
+    return None, None
+
+
+def drag_widget(orig, part, dx, dy):
+    """New geometry for a widget dragged by (dx, dy) panel pixels from `orig`
+    using `part`. Snaps to the grid, keeps the minimum size and stays on the
+    panel."""
+    mw, mh = dl.MIN_SIZE[orig['style']]
+    x0, y0 = orig['x'], orig['y']
+    x1, y1 = x0 + orig['w'], y0 + orig['h']
+    if part == 'move':
+        nx = max(0, min(W - orig['w'], snap(x0 + dx)))
+        ny = max(0, min(H - orig['h'], snap(y0 + dy)))
+        return dict(orig, x=nx, y=ny)
+    if 'w' in part:
+        x0 = max(0, min(x1 - mw, snap(x0 + dx)))
+    if 'e' in part:
+        x1 = min(W, max(x0 + mw, snap(x1 + dx)))
+    if 'n' in part:
+        y0 = max(0, min(y1 - mh, snap(y0 + dy)))
+    if 's' in part:
+        y1 = min(H, max(y0 + mh, snap(y1 + dy)))
+    return dict(orig, x=x0, y=y0, w=x1 - x0, h=y1 - y0)
+
+
+def place_new_widget(widgets, metric, style):
+    """Find a free-ish spot for a new widget of default size."""
+    w, h = (112, 112) if style == 'ring' else (148, 64)
+    for y in range(0, H - h + 1, 8):
+        for x in range(0, W - w + 1, 8):
+            if not any(x < o['x'] + o['w'] and o['x'] < x + w and
+                       y < o['y'] + o['h'] and o['y'] < y + h for o in widgets):
+                return {'metric': metric, 'style': style, 'x': x, 'y': y, 'w': w, 'h': h}
+    return {'metric': metric, 'style': style, 'x': (W - w) // 2, 'y': (H - h) // 2, 'w': w, 'h': h}
+
+
+# ---------------------------------------------------------------------------
+# Styling
+# ---------------------------------------------------------------------------
+
+CSS = """
+.device {
+  background: linear-gradient(160deg, #262830, #111216 60%);
+  border-radius: 34px;
+  padding: 22px;
+  box-shadow: 0 24px 48px rgba(0,0,0,.55), 0 2px 0 rgba(255,255,255,.05) inset,
+              0 0 0 1px rgba(255,255,255,.04);
+}
+.screen { background: #000; border-radius: 8px; }
+.screen-glow { box-shadow: 0 0 40px rgba(80,140,255,.10); border-radius: 8px; }
+.sidebar { background: alpha(@window_fg_color, .025); border-right: 1px solid alpha(@window_fg_color, .07); }
+.now-showing { font-size: 13px; }
+.live-dot { color: #3ddc84; font-size: 10px; }
+.offline-dot { color: #ff6b6b; font-size: 10px; }
+.mode-card {
+  border-radius: 16px; padding: 14px 8px 12px 8px;
+  background: alpha(@window_fg_color, .045);
+  border: 1px solid alpha(@window_fg_color, .07);
+  transition: all 150ms ease;
+}
+.mode-card:hover { background: alpha(@window_fg_color, .08); }
+.mode-card:checked {
+  background: alpha(@accent_bg_color, .20);
+  border-color: alpha(@accent_bg_color, .9);
+  box-shadow: 0 0 0 1px alpha(@accent_bg_color, .5) inset;
+}
+.mode-card image { color: alpha(@window_fg_color, .85); }
+.mode-card:checked image { color: @accent_color; }
+.mode-title { font-weight: 700; font-size: 14px; }
+.mode-caption { font-size: 11px; opacity: .6; }
+.on-badge {
+  background: #2ec27e; color: #fff; border-radius: 99px; padding: 1px 7px;
+  font-size: 9px; font-weight: 800; letter-spacing: 1px;
+}
+.page-title { font-size: 22px; font-weight: 800; }
+.page-sub { opacity: .65; }
+.editor-frame {
+  background: #05060a; border-radius: 14px; padding: 10px;
+  border: 1px solid alpha(@window_fg_color, .08);
+}
+.timeline-frame {
+  background: alpha(@window_fg_color, .04); border-radius: 14px; padding: 12px;
+  border: 1px solid alpha(@window_fg_color, .07);
+}
+.trim-label { font-feature-settings: "tnum"; font-size: 12px; opacity: .8; }
+.trim-length { font-feature-settings: "tnum"; font-weight: 700; }
+.thumb { border-radius: 10px; }
+.thumb-card { background: #000; border-radius: 10px; }
+.thumb-index {
+  background: rgba(0,0,0,.65); color: #fff; border-radius: 99px;
+  padding: 0 7px; font-size: 11px; font-weight: 700; margin: 6px;
+}
+.thumb-remove { margin: 4px; min-width: 24px; min-height: 24px; padding: 0; }
+.add-tile {
+  border-radius: 10px; border: 2px dashed alpha(@window_fg_color, .18);
+  background: transparent;
+}
+.add-tile:hover { background: alpha(@window_fg_color, .05); }
+.swatch { min-width: 56px; min-height: 56px; border-radius: 99px; padding: 0;
+  border: 3px solid alpha(@window_fg_color, .08); }
+.swatch:hover { border-color: alpha(@window_fg_color, .35); }
+.swatch-selected { border-color: @accent_color; }
+.brightness-box {
+  background: alpha(@window_fg_color, .06); border-radius: 99px; padding: 4px;
+}
+.palette-row button { padding: 4px 10px; }
+.hint { font-size: 12px; opacity: .55; }
+.credit { font-size: 11px; letter-spacing: .4px; opacity: .38; }
+.drop-highlight { box-shadow: 0 0 0 3px @accent_color inset; border-radius: 12px; }
+"""
+
+
+# ---------------------------------------------------------------------------
+# Widgets
+# ---------------------------------------------------------------------------
+
+class LayoutEditor(Gtk.DrawingArea):
+    """Canvas showing the real dashboard render with draggable, resizable
+    widget frames on top."""
+
+    def __init__(self, on_changed, on_selected):
+        super().__init__()
+        self.widgets = [dict(w) for w in dl.DEFAULT_WIDGETS]
+        self.info = None
+        self.extra_watts = 0.0
+        self.power_max = 750.0
+        self.selected = None
+        self.hover = (None, None)
+        self.on_changed = on_changed
+        self.on_selected = on_selected
+        self._surface = None
+        self._render_pending = False
+        self._drag = None
+        self.set_content_width(W * 3 // 2)
+        self.set_content_height(H * 3 // 2)
+        self.set_halign(Gtk.Align.CENTER)
+        self.set_draw_func(self._draw)
+
+        drag = Gtk.GestureDrag()
+        drag.connect('drag-begin', self._drag_begin)
+        drag.connect('drag-update', self._drag_update)
+        drag.connect('drag-end', self._drag_end)
+        self.add_controller(drag)
+        motion = Gtk.EventControllerMotion()
+        motion.connect('motion', self._motion)
+        self.add_controller(motion)
+        keys = Gtk.EventControllerKey()
+        keys.connect('key-pressed', self._key)
+        self.add_controller(keys)
+        self.set_focusable(True)
+        self.rerender()
+
+    # geometry ------------------------------------------------------------
+    def _transform(self):
+        aw, ah = self.get_width(), self.get_height()
+        scale = min(aw / W, ah / H)
+        return scale, (aw - W * scale) / 2, (ah - H * scale) / 2
+
+    def _to_panel(self, x, y):
+        scale, ox, oy = self._transform()
+        return (x - ox) / scale, (y - oy) / scale
+
+    # data ----------------------------------------------------------------
+    def set_widgets(self, widgets):
+        self.widgets = [dict(w) for w in widgets]
+        if self.selected is not None and self.selected >= len(self.widgets):
+            self.selected = None
+        self.rerender()
+
+    def set_info(self, info, extra_watts, power_max):
+        self.info, self.extra_watts, self.power_max = info, extra_watts, power_max
+        if self._drag is None:
+            self.rerender()
+
+    def rerender(self):
+        if self._render_pending:
+            return
+        self._render_pending = True
+        GLib.idle_add(self._do_render)
+
+    def _do_render(self):
+        self._render_pending = False
+        info = self.info or dl.get_system_info()
+        try:
+            img = dl.render_usage_image(info, extra_watts=self.extra_watts,
+                                        power_max=self.power_max, widgets=self.widgets,
+                                        ss=2, out_scale=2)
+            self._surface = pil_to_surface(img)
+        except Exception as e:  # noqa: BLE001
+            print(f"render failed: {e}", file=sys.stderr)
+        self.queue_draw()
+        return False
+
+    # drawing -------------------------------------------------------------
+    def _draw(self, area, cr, aw, ah):
+        scale, ox, oy = self._transform()
+        cr.save()
+        cr.translate(ox, oy)
+        cr.scale(scale, scale)
+        cr.rectangle(0, 0, W, H)
+        cr.clip()
+        if self._surface:
+            cr.save()
+            cr.scale(0.5, 0.5)
+            cr.set_source_surface(self._surface, 0, 0)
+            cr.get_source().set_filter(cairo.FILTER_GOOD)
+            cr.paint()
+            cr.restore()
+        else:
+            cr.set_source_rgb(0.02, 0.02, 0.03)
+            cr.paint()
+        cr.restore()
+
+        accent = (0.21, 0.52, 0.89)
+        for i, w in enumerate(self.widgets):
+            x = ox + w['x'] * scale
+            y = oy + w['y'] * scale
+            ww, hh = w['w'] * scale, w['h'] * scale
+            if i == self.selected:
+                cr.set_source_rgba(*accent, 1)
+                cr.set_line_width(2)
+                cr.set_dash([])
+                self._round_rect(cr, x + 1, y + 1, ww - 2, hh - 2, 10)
+                cr.stroke()
+                for hx, hy in ((x, y), (x + ww, y), (x, y + hh), (x + ww, y + hh)):
+                    cr.arc(hx, hy, 6, 0, 2 * math.pi)
+                    cr.set_source_rgb(1, 1, 1)
+                    cr.fill_preserve()
+                    cr.set_source_rgba(*accent, 1)
+                    cr.set_line_width(2)
+                    cr.stroke()
+                # size readout
+                label = f"{w['w']} × {w['h']}"
+                cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                cr.set_font_size(11)
+                ext = cr.text_extents(label)
+                bx, by = x + ww / 2 - ext.width / 2 - 6, y + hh + 6
+                if by + 18 > oy + H * scale:
+                    by = y + hh - 24
+                cr.set_source_rgba(*accent, 0.95)
+                self._round_rect(cr, bx, by, ext.width + 12, 18, 9)
+                cr.fill()
+                cr.set_source_rgb(1, 1, 1)
+                cr.move_to(bx + 6, by + 13)
+                cr.show_text(label)
+            elif i == self.hover[0]:
+                cr.set_source_rgba(1, 1, 1, 0.45)
+                cr.set_line_width(1.5)
+                cr.set_dash([5, 4])
+                self._round_rect(cr, x + 1, y + 1, ww - 2, hh - 2, 10)
+                cr.stroke()
+                cr.set_dash([])
+
+    @staticmethod
+    def _round_rect(cr, x, y, w, h, r):
+        r = min(r, w / 2, h / 2)
+        cr.new_sub_path()
+        cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+        cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+        cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+        cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+        cr.close_path()
+
+    # interaction ---------------------------------------------------------
+    CURSORS = {'move': 'move', 'nw': 'nwse-resize', 'se': 'nwse-resize',
+               'ne': 'nesw-resize', 'sw': 'nesw-resize'}
+
+    def _motion(self, ctrl, x, y):
+        if self._drag:
+            return
+        scale, _, _ = self._transform()
+        px, py = self._to_panel(x, y)
+        hit = hit_test(self.widgets, px, py, handle=8 / scale)
+        if hit != self.hover:
+            self.hover = hit
+            self.set_cursor_from_name(self.CURSORS.get(hit[1], 'default'))
+            self.queue_draw()
+
+    def _drag_begin(self, gesture, x, y):
+        self.grab_focus()
+        scale, _, _ = self._transform()
+        px, py = self._to_panel(x, y)
+        idx, part = hit_test(self.widgets, px, py, handle=8 / scale)
+        self.selected = idx
+        self.on_selected(idx)
+        if idx is not None:
+            self._drag = (idx, part, dict(self.widgets[idx]))
+        self.queue_draw()
+
+    def _drag_update(self, gesture, dx, dy):
+        if not self._drag:
+            return
+        idx, part, orig = self._drag
+        scale, _, _ = self._transform()
+        new = drag_widget(orig, part, dx / scale, dy / scale)
+        if new != self.widgets[idx]:
+            self.widgets[idx] = new
+            self.rerender()
+
+    def _drag_end(self, gesture, dx, dy):
+        if self._drag:
+            idx, part, orig = self._drag
+            self._drag = None
+            if self.widgets[idx] != orig:
+                self.on_changed()
+
+    def _key(self, ctrl, keyval, keycode, state):
+        if self.selected is None:
+            return False
+        step = 1 if state & Gdk.ModifierType.SHIFT_MASK else SNAP
+        moves = {Gdk.KEY_Left: (-step, 0), Gdk.KEY_Right: (step, 0),
+                 Gdk.KEY_Up: (0, -step), Gdk.KEY_Down: (0, step)}
+        if keyval in moves:
+            w = self.widgets[self.selected]
+            dx, dy = moves[keyval]
+            self.widgets[self.selected] = dict(
+                w, x=max(0, min(W - w['w'], w['x'] + dx)), y=max(0, min(H - w['h'], w['y'] + dy)))
+            self.rerender()
+            self.on_changed()
+            return True
+        if keyval in (Gdk.KEY_Delete, Gdk.KEY_BackSpace):
+            self.delete_selected()
+            return True
+        return False
+
+    def delete_selected(self):
+        if self.selected is None:
+            return
+        del self.widgets[self.selected]
+        self.selected = None
+        self.on_selected(None)
+        self.rerender()
+        self.on_changed()
+
+
+class TrimTimeline(Gtk.DrawingArea):
+    """Filmstrip with draggable start/end handles."""
+    HANDLE_W = 14
+    MIN_LEN = 0.5
+
+    def __init__(self, on_changed, on_scrub):
+        super().__init__()
+        self.duration = 0.0
+        self.start = 0.0
+        self.end = 0.0
+        self.thumbs = None          # cairo surface strip
+        self.on_changed = on_changed
+        self.on_scrub = on_scrub
+        self._drag = None
+        self.set_content_height(72)
+        self.set_hexpand(True)
+        self.set_draw_func(self._draw)
+        drag = Gtk.GestureDrag()
+        drag.connect('drag-begin', self._begin)
+        drag.connect('drag-update', self._update)
+        drag.connect('drag-end', self._end)
+        self.add_controller(drag)
+        motion = Gtk.EventControllerMotion()
+        motion.connect('motion', self._motion)
+        self.add_controller(motion)
+
+    def set_video(self, duration, start, end):
+        self.duration = duration
+        self.start = max(0.0, min(start, duration))
+        self.end = min(duration, end) if end else duration
+        if self.end - self.start < self.MIN_LEN:
+            self.start, self.end = 0.0, duration
+        self.queue_draw()
+
+    def _x(self, t):
+        hw = self.HANDLE_W
+        return hw + (self.get_width() - 2 * hw) * (t / self.duration if self.duration else 0)
+
+    def _t(self, x):
+        hw = self.HANDLE_W
+        span = max(1, self.get_width() - 2 * hw)
+        return max(0.0, min(self.duration, (x - hw) / span * self.duration))
+
+    def _draw(self, area, cr, aw, ah):
+        hw = self.HANDLE_W
+        r = 10
+        LayoutEditor._round_rect(cr, hw, 4, aw - 2 * hw, ah - 8, 6)
+        cr.save()
+        cr.clip()
+        if self.thumbs:
+            sx = (aw - 2 * hw) / self.thumbs.get_width()
+            sy = (ah - 8) / self.thumbs.get_height()
+            cr.translate(hw, 4)
+            cr.scale(sx, sy)
+            cr.set_source_surface(self.thumbs, 0, 0)
+            cr.paint()
+        else:
+            cr.set_source_rgba(1, 1, 1, 0.06)
+            cr.paint()
+        cr.restore()
+        if not self.duration:
+            return
+        xs, xe = self._x(self.start), self._x(self.end)
+        # dim outside the selection
+        cr.set_source_rgba(0, 0, 0, 0.62)
+        cr.rectangle(hw, 4, xs - hw, ah - 8)
+        cr.rectangle(xe, 4, aw - hw - xe, ah - 8)
+        cr.fill()
+        # selection frame
+        yel = (1.0, 0.80, 0.22)
+        cr.set_source_rgb(*yel)
+        cr.rectangle(xs, 0, xe - xs, 4)
+        cr.rectangle(xs, ah - 4, xe - xs, 4)
+        cr.fill()
+        for x, side in ((xs, -1), (xe, 1)):
+            hx = x - hw if side < 0 else x
+            cr.new_sub_path()
+            if side < 0:
+                cr.arc(hx + r, r, r, math.pi, 3 * math.pi / 2)
+                cr.line_to(hx + hw, 0)
+                cr.line_to(hx + hw, ah)
+                cr.arc(hx + r, ah - r, r, math.pi / 2, math.pi)
+            else:
+                cr.move_to(hx, 0)
+                cr.arc(hx + hw - r, r, r, -math.pi / 2, 0)
+                cr.arc(hx + hw - r, ah - r, r, 0, math.pi / 2)
+                cr.line_to(hx, ah)
+            cr.close_path()
+            cr.set_source_rgb(*yel)
+            cr.fill()
+            cr.set_source_rgba(0.25, 0.18, 0, 0.9)
+            cr.set_line_width(2)
+            cr.move_to(hx + hw / 2, ah / 2 - 9)
+            cr.line_to(hx + hw / 2, ah / 2 + 9)
+            cr.stroke()
+
+    def _part_at(self, x):
+        xs, xe = self._x(self.start), self._x(self.end)
+        if xs - self.HANDLE_W - 4 <= x <= xs + 4:
+            return 'start'
+        if xe - 4 <= x <= xe + self.HANDLE_W + 4:
+            return 'end'
+        if xs < x < xe:
+            return 'range'
+        return None
+
+    def _motion(self, ctrl, x, y):
+        part = self._part_at(x)
+        self.set_cursor_from_name({'start': 'ew-resize', 'end': 'ew-resize',
+                                   'range': 'grab'}.get(part, 'default'))
+
+    def _begin(self, g, x, y):
+        if not self.duration:
+            return
+        part = self._part_at(x)
+        if part is None:  # click outside: move nearest handle there
+            t = self._t(x)
+            part = 'start' if abs(t - self.start) < abs(t - self.end) else 'end'
+            if part == 'start':
+                self.start = min(t, self.end - self.MIN_LEN)
+            else:
+                self.end = max(t, self.start + self.MIN_LEN)
+            self.queue_draw()
+        self._drag = (part, self.start, self.end)
+
+    def _update(self, g, dx, dy):
+        if not self._drag:
+            return
+        part, s0, e0 = self._drag
+        dt = dx / max(1, self.get_width() - 2 * self.HANDLE_W) * self.duration
+        if part == 'start':
+            self.start = max(0.0, min(e0 - self.MIN_LEN, s0 + dt))
+            self.on_scrub(self.start)
+        elif part == 'end':
+            self.end = min(self.duration, max(s0 + self.MIN_LEN, e0 + dt))
+            self.on_scrub(self.end)
+        else:
+            length = e0 - s0
+            self.start = max(0.0, min(self.duration - length, s0 + dt))
+            self.end = self.start + length
+            self.on_scrub(self.start)
+        self.queue_draw()
+        self.on_changed(final=False)
+
+    def _end(self, g, dx, dy):
+        if self._drag:
+            self._drag = None
+            self.on_changed(final=True)
+
+
+def mode_card(icon, title, caption):
+    btn = Gtk.ToggleButton()
+    btn.add_css_class('mode-card')
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    top = Gtk.Overlay()
+    img = Gtk.Image.new_from_icon_name(icon)
+    img.set_pixel_size(28)
+    img.set_margin_top(4)
+    img.set_margin_bottom(4)
+    top.set_child(img)
+    badge = Gtk.Label(label='LIVE')
+    badge.add_css_class('on-badge')
+    badge.set_halign(Gtk.Align.END)
+    badge.set_valign(Gtk.Align.START)
+    badge.set_visible(False)
+    outer = Gtk.Overlay()
+    outer.set_child(box)
+    outer.add_overlay(badge)
+    box.append(top)
+    t = Gtk.Label(label=title)
+    t.add_css_class('mode-title')
+    c = Gtk.Label(label=caption)
+    c.add_css_class('mode-caption')
+    box.append(t)
+    box.append(c)
+    btn.set_child(outer)
+    btn.badge = badge
+    return btn
+
+
+def page_header(title, subtitle):
+    box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+    texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
+    t = Gtk.Label(label=title, xalign=0)
+    t.add_css_class('page-title')
+    s = Gtk.Label(label=subtitle, xalign=0, wrap=True)
+    s.add_css_class('page-sub')
+    texts.append(t)
+    texts.append(s)
+    box.append(texts)
+    return box
+
+
+def show_button(label='Show on Cooler'):
+    b = Gtk.Button()
+    content = Adw.ButtonContent(icon_name='media-playback-start-symbolic', label=label)
+    b.set_child(content)
+    b.add_css_class('suggested-action')
+    b.add_css_class('pill')
+    b.set_valign(Gtk.Align.CENTER)
+    return b
+
+
+def live_label():
+    lbl = Gtk.Label()
+    lbl.set_markup('<span foreground="#2ec27e">●</span>  Showing on cooler')
+    lbl.set_valign(Gtk.Align.CENTER)
+    lbl.add_css_class('dim-label')
+    return lbl
+
+
+def segmented(options, active, on_change):
+    """Adw.ToggleGroup of (name, label) pairs."""
+    group = Adw.ToggleGroup()
+    for name, label in options:
+        group.add(Adw.Toggle(name=name, label=label))
+    group.set_active_name(active)
+    group.connect('notify::active-name', lambda g, _p: on_change(g.get_active_name()))
+    group.set_valign(Gtk.Align.CENTER)
+    return group
+
+
+# ---------------------------------------------------------------------------
+# Main window
+# ---------------------------------------------------------------------------
+
+class Window(Adw.ApplicationWindow):
+    MODES = [('monitor', 'power-profile-performance-symbolic', 'Stats', 'Live system data'),
+             ('slides', 'image-x-generic-symbolic', 'Images', 'Photo or slideshow'),
+             ('video', 'video-x-generic-symbolic', 'Video', 'Trimmed loop'),
+             ('solid', 'preferences-color-symbolic', 'Color', 'Solid fill')]
+
+    def __init__(self, app):
+        super().__init__(application=app, title='DeepCool LM')
+        self.set_default_size(1180, 760)
+        self.set_size_request(980, 640)
+        self.cfg = load_config()
+        self.status = None
+        self.online = None
+        self._layout_timer = None
+        self._power_timer = None
+        self._scrub_job = None
+        self._scrub_target = None
+
+        self.toasts = Adw.ToastOverlay()
+        view = Adw.ToolbarView()
+        self.toasts.set_child(view)
+        self.set_content(self.toasts)
+
+        header = Adw.HeaderBar()
+        self.title = Adw.WindowTitle(title='DeepCool LM', subtitle='Connecting…')
+        header.set_title_widget(self.title)
+        menu = Gio.Menu()
+        menu.append('Keyboard Shortcuts', 'app.shortcuts')
+        menu.append('About DeepCool LM', 'app.about')
+        menu_btn = Gtk.MenuButton(icon_name='open-menu-symbolic', menu_model=menu,
+                                  tooltip_text='Main Menu', primary=True)
+        header.pack_end(menu_btn)
+        view.add_top_bar(header)
+
+        self.banner = Adw.Banner(title="The DeepCool LM service isn't running",
+                                 button_label='Start Service')
+        self.banner.connect('button-clicked', self._start_service)
+        view.add_top_bar(self.banner)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        view.set_content(body)
+        body.append(self._build_sidebar())
+
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+        body.append(right)
+
+        cards = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10, homogeneous=True)
+        cards.set_margin_top(18)
+        cards.set_margin_start(24)
+        cards.set_margin_end(24)
+        cards.set_margin_bottom(6)
+        right.append(cards)
+
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE,
+                               transition_duration=180, vexpand=True)
+        right.append(self.stack)
+
+        self.cards = {}
+        first = None
+        for name, icon, title, caption in self.MODES:
+            card = mode_card(icon, title, caption)
+            if first:
+                card.set_group(first)
+            else:
+                first = card
+            card.connect('toggled', self._card_toggled, name)
+            cards.append(card)
+            self.cards[name] = card
+
+        self.stack.add_named(self._build_stats_page(), 'monitor')
+        self.stack.add_named(self._build_images_page(), 'slides')
+        self.stack.add_named(self._build_video_page(), 'video')
+        self.stack.add_named(self._build_color_page(), 'solid')
+
+        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        drop.connect('drop', self._on_drop)
+        drop.connect('enter', lambda *a: (body.add_css_class('drop-highlight'), Gdk.DragAction.COPY)[1])
+        drop.connect('leave', lambda *a: body.remove_css_class('drop-highlight'))
+        self.add_controller(drop)
+
+        self._first_status = True
+        self.cards['monitor'].set_active(True)
+        self._poll_status()
+        GLib.timeout_add(1500, self._poll_status)
+        GLib.timeout_add(350, self._poll_preview)
+
+    # -- sidebar ------------------------------------------------------------
+    def _build_sidebar(self):
+        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        side.add_css_class('sidebar')
+        side.set_size_request(420, -1)
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18,
+                        valign=Gtk.Align.CENTER, vexpand=True)
+        inner.set_margin_start(32)
+        inner.set_margin_end(32)
+        side.append(inner)
+
+        device = Gtk.Box()
+        device.add_css_class('device')
+        device.set_halign(Gtk.Align.CENTER)
+        screen = Gtk.Box()
+        screen.add_css_class('screen')
+        screen.add_css_class('screen-glow')
+        screen.set_overflow(Gtk.Overflow.HIDDEN)
+        self.preview = Gtk.Picture()
+        self.preview.set_size_request(320, 240)
+        self.preview.set_content_fit(Gtk.ContentFit.FILL)
+        screen.append(self.preview)
+        device.append(screen)
+        inner.append(device)
+
+        self.now_showing = Gtk.Label()
+        self.now_showing.add_css_class('now-showing')
+        self.now_showing.set_wrap(True)
+        self.now_showing.set_justify(Gtk.Justification.CENTER)
+        inner.append(self.now_showing)
+
+        bright = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
+        bright.add_css_class('brightness-box')
+        down = Gtk.Button(icon_name='list-remove-symbolic', tooltip_text='Dimmer')
+        down.add_css_class('circular')
+        down.add_css_class('flat')
+        up = Gtk.Button(icon_name='list-add-symbolic', tooltip_text='Brighter')
+        up.add_css_class('circular')
+        up.add_css_class('flat')
+        lbl = Gtk.Box(spacing=6)
+        lbl.append(Gtk.Image.new_from_icon_name('display-brightness-symbolic'))
+        lbl.append(Gtk.Label(label='Brightness'))
+        lbl.set_margin_start(6)
+        lbl.set_margin_end(6)
+        down.connect('clicked', lambda *_: ipc({'action': 'brightness_down'}, self._result))
+        up.connect('clicked', lambda *_: ipc({'action': 'brightness_up'}, self._result))
+        bright.append(down)
+        bright.append(lbl)
+        bright.append(up)
+        inner.append(bright)
+
+        hint = Gtk.Label(label='Tip: drop an image or video anywhere on this window.')
+        hint.add_css_class('hint')
+        hint.set_wrap(True)
+        hint.set_justify(Gtk.Justification.CENTER)
+        inner.append(hint)
+
+        credit = Gtk.Label()
+        credit.set_markup(f'Built by <b>{AUTHOR}</b>')
+        credit.add_css_class('credit')
+        credit.set_margin_bottom(18)
+        side.append(credit)
+        return side
+
+    @staticmethod
+    def _scroll_page(child):
+        clamp = Adw.Clamp(maximum_size=760, tightening_threshold=600)
+        clamp.set_child(child)
+        child.set_margin_top(14)
+        child.set_margin_bottom(28)
+        child.set_margin_start(24)
+        child.set_margin_end(24)
+        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+        sw.set_child(clamp)
+        return sw
+
+    # -- stats page -------------------------------------------------------------
+    def _build_stats_page(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        head = page_header('System Stats', 'Live CPU, GPU, memory and power readings.')
+        self.stats_action = Gtk.Stack(hhomogeneous=False)
+        btn = show_button('Show Stats')
+        btn.connect('clicked', lambda *_: ipc({'action': 'monitor'}, self._result))
+        self.stats_action.add_named(btn, 'button')
+        self.stats_action.add_named(live_label(), 'live')
+        head.append(self.stats_action)
+        page.append(head)
+
+        style_row = Gtk.Box(spacing=12)
+        style_lbl = Gtk.Label(label='Style', xalign=0, hexpand=True)
+        style_lbl.add_css_class('heading')
+        style_row.append(style_lbl)
+        self.layout_toggle = segmented([('usage', 'Custom Dashboard'), ('classic', 'Classic')],
+                                       'usage', self._layout_style_changed)
+        style_row.append(self.layout_toggle)
+        page.append(style_row)
+
+        self.editor_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        page.append(self.editor_box)
+
+        frame = Gtk.Box(halign=Gtk.Align.CENTER)
+        frame.add_css_class('editor-frame')
+        self.editor = LayoutEditor(self._layout_edited, self._widget_selected)
+        frame.append(self.editor)
+        self.editor_box.append(frame)
+
+        # palette / selection toolbar
+        bar = Gtk.Box(spacing=8)
+        bar.add_css_class('palette-row')
+        add = Gtk.MenuButton(label='Add Widget', icon_name='list-add-symbolic')
+        add.set_child(Adw.ButtonContent(icon_name='list-add-symbolic', label='Add Widget'))
+        add.add_css_class('suggested-action')
+        add.set_popover(self._build_add_popover())
+        bar.append(add)
+
+        self.sel_box = Gtk.Box(spacing=8, hexpand=True)
+        self.metric_names = list(dl.METRICS)
+        self.metric_dd = Gtk.DropDown.new_from_strings([dl.METRICS[m] for m in self.metric_names])
+        self.metric_dd.connect('notify::selected', self._sel_metric_changed)
+        self.sel_box.append(self.metric_dd)
+        self.style_toggle = segmented([('ring', 'Ring'), ('card', 'Card')], 'ring',
+                                      self._sel_style_changed)
+        self.sel_box.append(self.style_toggle)
+        front = Gtk.Button(icon_name='go-top-symbolic', tooltip_text='Bring to front')
+        front.connect('clicked', self._bring_front)
+        self.sel_box.append(front)
+        delete = Gtk.Button(icon_name='user-trash-symbolic', tooltip_text='Remove widget (Delete)')
+        delete.add_css_class('destructive-action')
+        delete.connect('clicked', lambda *_: self.editor.delete_selected())
+        self.sel_box.append(delete)
+        self.sel_box.set_sensitive(False)
+        bar.append(self.sel_box)
+
+        reset = Gtk.Button(label='Reset', tooltip_text='Restore the default layout')
+        reset.connect('clicked', self._reset_layout)
+        bar.append(reset)
+        self.editor_box.append(bar)
+
+        hint = Gtk.Label(label='Drag a widget to move it, drag a corner to resize. '
+                               'Arrow keys nudge, Delete removes. Changes go live instantly.',
+                         xalign=0, wrap=True)
+        hint.add_css_class('hint')
+        self.editor_box.append(hint)
+
+        power = Adw.PreferencesGroup(title='Power Estimate',
+                                     description='Linux can only measure CPU and GPU power. '
+                                                 'Add an allowance for the rest of the PC '
+                                                 '(drives, fans, motherboard) to estimate the total.')
+        self.extra_row = Adw.SpinRow.new_with_range(0, 500, 5)
+        self.extra_row.set_title('Other components')
+        self.extra_row.set_subtitle('Watts added to measured CPU + GPU')
+        self.extra_row.connect('notify::value', self._power_changed)
+        power.add(self.extra_row)
+        self.pmax_row = Adw.SpinRow.new_with_range(100, 2000, 50)
+        self.pmax_row.set_title('Power bar full at')
+        self.pmax_row.set_subtitle('Watts, usually your PSU rating')
+        self.pmax_row.set_value(750)
+        self.pmax_row.connect('notify::value', self._power_changed)
+        power.add(self.pmax_row)
+        page.append(power)
+        self.power_group = power
+        return self._scroll_page(page)
+
+    def _build_add_popover(self):
+        pop = Gtk.Popover()
+        grid = Gtk.Grid(column_spacing=6, row_spacing=4)
+        grid.set_margin_top(8)
+        grid.set_margin_bottom(8)
+        grid.set_margin_start(8)
+        grid.set_margin_end(8)
+        for c, text in ((1, 'Ring'), (2, 'Card')):
+            l = Gtk.Label(label=text)
+            l.add_css_class('caption-heading')
+            grid.attach(l, c, 0, 1, 1)
+        for r, (metric, title) in enumerate(dl.METRICS.items(), start=1):
+            grid.attach(Gtk.Label(label=title, xalign=0, margin_end=12), 0, r, 1, 1)
+            for c, style in ((1, 'ring'), (2, 'card')):
+                if metric == 'clock' and style == 'ring':
+                    continue
+                b = Gtk.Button(icon_name='list-add-symbolic')
+                b.add_css_class('flat')
+                b.connect('clicked', self._add_widget, metric, style, pop)
+                grid.attach(b, c, r, 1, 1)
+        pop.set_child(grid)
+        return pop
+
+    def _add_widget(self, btn, metric, style, pop):
+        pop.popdown()
+        if len(self.editor.widgets) >= dl.MAX_WIDGETS:
+            self.toast(f"A dashboard can hold up to {dl.MAX_WIDGETS} widgets")
+            return
+        w = place_new_widget(self.editor.widgets, metric, style)
+        self.editor.widgets.append(w)
+        self.editor.selected = len(self.editor.widgets) - 1
+        self._widget_selected(self.editor.selected)
+        self.editor.rerender()
+        self._layout_edited()
+
+    def _widget_selected(self, idx):
+        self._syncing_sel = True
+        if idx is None:
+            self.sel_box.set_sensitive(False)
+        else:
+            w = self.editor.widgets[idx]
+            self.sel_box.set_sensitive(True)
+            self.metric_dd.set_selected(self.metric_names.index(w['metric']))
+            self.style_toggle.set_active_name(w['style'])
+            self.style_toggle.set_sensitive(w['metric'] != 'clock')
+        self._syncing_sel = False
+
+    def _sel_metric_changed(self, dd, _p):
+        idx = self.editor.selected
+        if getattr(self, '_syncing_sel', False) or idx is None:
+            return
+        metric = self.metric_names[dd.get_selected()]
+        w = dict(self.editor.widgets[idx], metric=metric)
+        if metric == 'clock':
+            w['style'] = 'card'
+        self.editor.widgets[idx] = (dl.validate_widgets([w]) or [w])[0]
+        self._widget_selected(idx)
+        self.editor.rerender()
+        self._layout_edited()
+
+    def _sel_style_changed(self, style):
+        idx = self.editor.selected
+        if getattr(self, '_syncing_sel', False) or idx is None:
+            return
+        w = dict(self.editor.widgets[idx], style=style)
+        self.editor.widgets[idx] = (dl.validate_widgets([w]) or [w])[0]
+        self.editor.rerender()
+        self._layout_edited()
+
+    def _bring_front(self, *_):
+        idx = self.editor.selected
+        if idx is None:
+            return
+        w = self.editor.widgets.pop(idx)
+        self.editor.widgets.append(w)
+        self.editor.selected = len(self.editor.widgets) - 1
+        self.editor.rerender()
+        self._layout_edited()
+
+    def _reset_layout(self, *_):
+        self.editor.set_widgets(dl.DEFAULT_WIDGETS)
+        self.editor.selected = None
+        self._widget_selected(None)
+        self._layout_edited()
+
+    def _layout_edited(self):
+        """Debounced: push the edited layout to the cooler and show stats."""
+        if self._layout_timer:
+            GLib.source_remove(self._layout_timer)
+
+        def push():
+            self._layout_timer = None
+            ipc({'action': 'layout', 'layout': 'usage', 'widgets': self.editor.widgets},
+                self._result)
+            if self.status and self.status.get('mode') != 'monitor':
+                ipc({'action': 'monitor'}, self._result)
+            return False
+        self._layout_timer = GLib.timeout_add(250, push)
+
+    def _layout_style_changed(self, name):
+        self.editor_box.set_visible(name == 'usage')
+        self.power_group.set_visible(name == 'usage')
+        if getattr(self, '_syncing', False):
+            return
+        ipc({'action': 'layout', 'layout': name}, self._result)
+        ipc({'action': 'monitor'}, self._result)
+
+    def _power_changed(self, *_):
+        if getattr(self, '_syncing', False):
+            return
+        if self._power_timer:
+            GLib.source_remove(self._power_timer)
+
+        def push():
+            self._power_timer = None
+            ipc({'action': 'layout', 'extra_watts': self.extra_row.get_value(),
+                 'power_max': self.pmax_row.get_value()}, self._result)
+            self.editor.extra_watts = self.extra_row.get_value()
+            self.editor.power_max = self.pmax_row.get_value()
+            self.editor.rerender()
+            return False
+        self._power_timer = GLib.timeout_add(300, push)
+
+    # -- images page --------------------------------------------------------------
+    def _build_images_page(self):
+        self.image_paths = [p for p in self.cfg.get('images', []) if os.path.isfile(p)]
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        head = page_header('Images', 'Show one picture, or several as a slideshow.')
+        self.slides_action = Gtk.Stack(hhomogeneous=False)
+        btn = show_button()
+        btn.connect('clicked', self._send_slides)
+        self.slides_action.add_named(btn, 'button')
+        self.slides_action.add_named(live_label(), 'live')
+        head.append(self.slides_action)
+        page.append(head)
+
+        self.images_stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        empty = Adw.StatusPage(icon_name='image-x-generic-symbolic', title='No Images Yet',
+                               description='Pick one image to show it, or several for a slideshow.')
+        add_btn = Gtk.Button(label='Choose Images…', halign=Gtk.Align.CENTER)
+        add_btn.add_css_class('pill')
+        add_btn.add_css_class('suggested-action')
+        add_btn.connect('clicked', self._choose_images)
+        empty.set_child(add_btn)
+        self.images_stack.add_named(empty, 'empty')
+
+        filled = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        self.flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, column_spacing=10,
+                                row_spacing=10, min_children_per_line=3, max_children_per_line=4,
+                                homogeneous=True)
+        filled.append(self.flow)
+
+        opts = Adw.PreferencesGroup(title='Slideshow')
+        self.interval_row = Adw.SpinRow.new_with_range(1, 3600, 1)
+        self.interval_row.set_title('Seconds per image')
+        self.interval_row.set_value(self.cfg.get('interval', 5))
+        self.interval_row.connect('notify::value', self._slide_opts_changed)
+        opts.add(self.interval_row)
+        self.fade_row = Adw.SwitchRow(title='Crossfade', subtitle='Blend smoothly between images')
+        self.fade_row.set_active(self.cfg.get('transition', 'fade') == 'fade')
+        self.fade_row.connect('notify::active', self._slide_opts_changed)
+        opts.add(self.fade_row)
+        fit_row = Adw.ActionRow(title='Framing', subtitle='Fill crops to the screen; Fit shows the whole image')
+        self.image_fit = segmented([('fill', 'Fill'), ('fit', 'Fit')],
+                                   self.cfg.get('image_fit', 'fill'), self._image_fit_changed)
+        fit_row.add_suffix(self.image_fit)
+        opts.add(fit_row)
+        filled.append(opts)
+        self.images_stack.add_named(filled, 'list')
+        page.append(self.images_stack)
+        self._refresh_thumbs()
+        return self._scroll_page(page)
+
+    def _refresh_thumbs(self):
+        self.flow.remove_all()
+        self.images_stack.set_visible_child_name('list' if self.image_paths else 'empty')
+        self.slides_action.set_sensitive(bool(self.image_paths))
+        fit = self.image_fit.get_active_name()
+        for i, path in enumerate(self.image_paths):
+            overlay = Gtk.Overlay()
+            overlay.add_css_class('thumb-card')
+            overlay.set_overflow(Gtk.Overflow.HIDDEN)
+            pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER)
+            pic.set_size_request(160, 120)
+            pic.add_css_class('thumb')
+            overlay.set_child(pic)
+            idx = Gtk.Label(label=str(i + 1), halign=Gtk.Align.START, valign=Gtk.Align.START)
+            idx.add_css_class('thumb-index')
+            overlay.add_overlay(idx)
+            rm = Gtk.Button(icon_name='window-close-symbolic', halign=Gtk.Align.END,
+                            valign=Gtk.Align.START, tooltip_text='Remove')
+            rm.add_css_class('circular')
+            rm.add_css_class('osd')
+            rm.add_css_class('thumb-remove')
+            rm.connect('clicked', self._remove_image, path)
+            overlay.add_overlay(rm)
+            overlay.set_tooltip_text(os.path.basename(path))
+            self.flow.append(overlay)
+
+            def load(p=path, picture=pic):
+                with Image.open(p) as im:
+                    return dl.fit_image(im, fit).resize((W // 2, H // 2), Image.Resampling.LANCZOS)
+            run_async(load, lambda img, picture=pic: picture.set_paintable(pil_to_texture(img))
+                      if isinstance(img, Image.Image) else None)
+        add = Gtk.Button()
+        add.add_css_class('add-tile')
+        add.set_size_request(160, 120)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, valign=Gtk.Align.CENTER)
+        box.append(Gtk.Image.new_from_icon_name('list-add-symbolic'))
+        box.append(Gtk.Label(label='Add Images'))
+        add.set_child(box)
+        add.connect('clicked', self._choose_images)
+        self.flow.append(add)
+
+    def _remove_image(self, btn, path):
+        self.image_paths.remove(path)
+        self._save_images()
+        self._refresh_thumbs()
+
+    def _save_images(self):
+        self.cfg['images'] = self.image_paths
+        save_config(self.cfg)
+
+    def _choose_images(self, *_):
+        dialog = Gtk.FileDialog(title='Choose Images')
+        f = Gtk.FileFilter(name='Images')
+        f.add_mime_type('image/*')
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(f)
+        dialog.set_filters(filters)
+        dialog.open_multiple(self, None, self._images_chosen)
+
+    def _images_chosen(self, dialog, result):
+        try:
+            files = dialog.open_multiple_finish(result)
+        except GLib.Error:
+            return
+        paths = [files.get_item(i).get_path() for i in range(files.get_n_items())]
+        self.add_images([p for p in paths if p])
+
+    def add_images(self, paths):
+        new = [p for p in paths if p not in self.image_paths]
+        self.image_paths.extend(new)
+        self.image_paths = self.image_paths[:dl.MAX_SLIDES]
+        self._save_images()
+        self._refresh_thumbs()
+        self.cards['slides'].set_active(True)
+
+    def _image_fit_changed(self, name):
+        self.cfg['image_fit'] = name
+        save_config(self.cfg)
+        self._refresh_thumbs()
+
+    def _slide_opts_changed(self, *_):
+        self.cfg['interval'] = self.interval_row.get_value()
+        self.cfg['transition'] = 'fade' if self.fade_row.get_active() else 'cut'
+        save_config(self.cfg)
+        if self.status and self.status.get('mode') == 'slides':
+            ipc({'action': 'slide_options', 'interval': self.cfg['interval'],
+                 'transition': self.cfg['transition']}, self._result)
+
+    def _send_slides(self, *_):
+        if not self.image_paths:
+            return
+        fit = self.image_fit.get_active_name()
+        paths = list(self.image_paths)
+        n = len(paths)
+        self.toast(f"Sending {n} image{'s' if n != 1 else ''} to the cooler…")
+
+        def work():
+            images = []
+            for p in paths:
+                with Image.open(p) as im:
+                    buf = io.BytesIO()
+                    dl.fit_image(im, fit).save(buf, 'PNG')
+                    images.append(base64.b64encode(buf.getvalue()).decode('ascii'))
+            return dl.send_ipc_command({
+                'action': 'slides', 'images': images,
+                'names': [os.path.basename(p) for p in paths], 'fit': fit,
+                'interval': self.interval_row.get_value(),
+                'transition': 'fade' if self.fade_row.get_active() else 'cut'}, timeout=60)
+        run_async(work, self._result)
+
+    # -- video page ---------------------------------------------------------------
+    def _build_video_page(self):
+        self.video_path = self.cfg.get('video_path')
+        if self.video_path and not os.path.isfile(self.video_path):
+            self.video_path = None
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        head = page_header('Video', 'Loop any clip — drag the yellow handles to trim it.')
+        self.video_action = Gtk.Stack(hhomogeneous=False)
+        btn = show_button('Play on Cooler')
+        btn.connect('clicked', self._send_video)
+        self.video_action.add_named(btn, 'button')
+        self.video_action.add_named(live_label(), 'live')
+        head.append(self.video_action)
+        page.append(head)
+
+        self.video_stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        empty = Adw.StatusPage(icon_name='video-x-generic-symbolic', title='No Video Selected',
+                               description='Choose a clip, then trim it to the part you want to loop.')
+        choose = Gtk.Button(label='Choose Video…', halign=Gtk.Align.CENTER)
+        choose.add_css_class('pill')
+        choose.add_css_class('suggested-action')
+        choose.connect('clicked', self._choose_video)
+        empty.set_child(choose)
+        self.video_stack.add_named(empty, 'empty')
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        file_row = Gtk.Box(spacing=10)
+        icon = Gtk.Image.new_from_icon_name('video-x-generic-symbolic')
+        file_row.append(icon)
+        self.video_name = Gtk.Label(xalign=0, hexpand=True, ellipsize=3)
+        self.video_name.add_css_class('heading')
+        file_row.append(self.video_name)
+        change = Gtk.Button(label='Change…')
+        change.add_css_class('flat')
+        change.connect('clicked', self._choose_video)
+        file_row.append(change)
+        box.append(file_row)
+
+        tl = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        tl.add_css_class('timeline-frame')
+        frame_wrap = Gtk.Box(halign=Gtk.Align.CENTER)
+        frame_wrap.add_css_class('screen')
+        frame_wrap.set_overflow(Gtk.Overflow.HIDDEN)
+        self.frame_pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER)
+        self.frame_pic.set_size_request(384, 288)
+        frame_wrap.append(self.frame_pic)
+        tl.append(frame_wrap)
+        self.timeline = TrimTimeline(self._trim_changed, self._scrub)
+        tl.append(self.timeline)
+        labels = Gtk.CenterBox()
+        self.trim_start_lbl = Gtk.Label()
+        self.trim_start_lbl.add_css_class('trim-label')
+        self.trim_len_lbl = Gtk.Label()
+        self.trim_len_lbl.add_css_class('trim-length')
+        self.trim_end_lbl = Gtk.Label()
+        self.trim_end_lbl.add_css_class('trim-label')
+        labels.set_start_widget(self.trim_start_lbl)
+        labels.set_center_widget(self.trim_len_lbl)
+        labels.set_end_widget(self.trim_end_lbl)
+        tl.append(labels)
+        box.append(tl)
+
+        opts = Adw.PreferencesGroup()
+        fit_row = Adw.ActionRow(title='Framing', subtitle='Fill crops to the screen; Fit letterboxes')
+        self.video_fit = segmented([('fill', 'Fill'), ('fit', 'Fit')],
+                                   self.cfg.get('video_fit', 'fill'), self._video_opt_changed)
+        fit_row.add_suffix(self.video_fit)
+        opts.add(fit_row)
+        self.fps_row = Adw.SpinRow.new_with_range(5, 30, 1)
+        self.fps_row.set_title('Frame rate')
+        self.fps_row.set_subtitle('Frames per second sent to the cooler')
+        self.fps_row.set_value(self.cfg.get('video_fps', 15))
+        self.fps_row.connect('notify::value', self._video_opt_changed)
+        opts.add(self.fps_row)
+        box.append(opts)
+        self.video_stack.add_named(box, 'video')
+        page.append(self.video_stack)
+        if self.video_path:
+            self._load_video(self.video_path, self.cfg.get('video_start', 0),
+                             self.cfg.get('video_end'))
+        else:
+            self.video_action.set_sensitive(False)
+        return self._scroll_page(page)
+
+    def _choose_video(self, *_):
+        dialog = Gtk.FileDialog(title='Choose a Video')
+        f = Gtk.FileFilter(name='Videos')
+        f.add_mime_type('video/*')
+        f.add_mime_type('image/gif')
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(f)
+        dialog.set_filters(filters)
+        dialog.open(self, None, self._video_chosen)
+
+    def _video_chosen(self, dialog, result):
+        try:
+            f = dialog.open_finish(result)
+        except GLib.Error:
+            return
+        if f and f.get_path():
+            self.set_video(f.get_path())
+
+    def set_video(self, path):
+        self._load_video(path, 0, None)
+        self.cards['video'].set_active(True)
+
+    def _load_video(self, path, start, end):
+        self.video_path = path
+        self.video_name.set_label(os.path.basename(path))
+        self.video_stack.set_visible_child_name('video')
+        self.video_action.set_sensitive(True)
+        self.timeline.thumbs = None
+        self.timeline.set_video(0, 0, 0)
+
+        def probe():
+            out = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+                                  '-of', 'csv=p=0', path], capture_output=True, text=True,
+                                 timeout=15)
+            return float(out.stdout.strip())
+
+        def probed(duration):
+            if not isinstance(duration, float):
+                self.toast(f"Couldn't read {os.path.basename(path)}")
+                return
+            self.timeline.set_video(duration, start or 0, end)
+            self._trim_changed(final=True, save=False)
+            self._scrub(self.timeline.start)
+            run_async(self._filmstrip, self._filmstrip_ready, path, duration)
+        run_async(probe, probed)
+
+    @staticmethod
+    def _filmstrip(path, duration, n=12, tw=96, th=54):
+        vf = (f"fps={n / max(duration, 0.1):.6f},scale={tw}:{th}:force_original_aspect_ratio=increase,"
+              f"crop={tw}:{th}")
+        out = subprocess.run(['ffmpeg', '-nostdin', '-loglevel', 'error', '-i', path, '-an',
+                              '-vf', vf, '-frames:v', str(n), '-pix_fmt', 'rgb24', '-f',
+                              'rawvideo', 'pipe:1'], capture_output=True, timeout=60)
+        size = tw * th * 3
+        frames = [out.stdout[i:i + size] for i in range(0, len(out.stdout) - size + 1, size)]
+        strip = Image.new('RGB', (tw * n, th))
+        for i, fr in enumerate(frames[:n]):
+            strip.paste(Image.frombytes('RGB', (tw, th), fr), (i * tw, 0))
+        if frames and len(frames) < n:  # stretch the last frame to fill
+            last = Image.frombytes('RGB', (tw, th), frames[-1])
+            for i in range(len(frames), n):
+                strip.paste(last, (i * tw, 0))
+        return strip
+
+    def _filmstrip_ready(self, strip):
+        if isinstance(strip, Image.Image):
+            self.timeline.thumbs = pil_to_surface(strip)
+            self.timeline.queue_draw()
+
+    def _scrub(self, t):
+        """Show the frame at t (latest request wins, one ffmpeg at a time)."""
+        self._scrub_target = t
+        if self._scrub_job:
+            return
+        self._scrub_job = True
+
+        def grab(path, t, fit):
+            vf = (f"scale={W * 2}:{H * 2}:force_original_aspect_ratio="
+                  + ("decrease,pad=" + f"{W * 2}:{H * 2}:(ow-iw)/2:(oh-ih)/2:black" if fit == 'fit'
+                     else f"increase,crop={W * 2}:{H * 2}"))
+            out = subprocess.run(['ffmpeg', '-nostdin', '-loglevel', 'error', '-ss', f"{t:.3f}",
+                                  '-i', path, '-frames:v', '1', '-vf', vf, '-f', 'image2pipe',
+                                  '-c:v', 'png', 'pipe:1'], capture_output=True, timeout=20)
+            return out.stdout, t
+
+        def done(result):
+            self._scrub_job = None
+            if isinstance(result, tuple) and result[0]:
+                data, t_done = result
+                self.frame_pic.set_paintable(Gdk.Texture.new_from_bytes(GLib.Bytes.new(data)))
+                if self._scrub_target is not None and abs(self._scrub_target - t_done) > 0.01:
+                    self._scrub(self._scrub_target)
+        run_async(grab, done, self.video_path, t, self.video_fit.get_active_name())
+
+    def _trim_changed(self, final, save=True):
+        tl = self.timeline
+        self.trim_start_lbl.set_label(f"Start  {fmt_time(tl.start)}")
+        self.trim_end_lbl.set_label(f"End  {fmt_time(tl.end)}")
+        self.trim_len_lbl.set_label(f"{tl.end - tl.start:.1f} s loop")
+        if final and save:
+            self.cfg.update(video_path=self.video_path, video_start=tl.start, video_end=tl.end)
+            save_config(self.cfg)
+            self._mark_video_dirty()
+
+    def _video_opt_changed(self, *_):
+        self.cfg['video_fit'] = self.video_fit.get_active_name()
+        self.cfg['video_fps'] = int(self.fps_row.get_value())
+        save_config(self.cfg)
+        if self.video_path and self.timeline.duration:
+            self._scrub(self.timeline.start)
+        self._mark_video_dirty()
+
+    def _mark_video_dirty(self):
+        """Settings differ from what's playing: offer the Play button again."""
+        self._video_dirty = True
+        self._update_actions()
+
+    def _send_video(self, *_):
+        if not self.video_path:
+            return
+        tl = self.timeline
+        end = tl.end if tl.duration and tl.end < tl.duration - 0.05 else None
+        self.cfg.update(video_path=self.video_path, video_start=tl.start, video_end=tl.end)
+        save_config(self.cfg)
+        self._video_dirty = False
+        ipc({'action': 'video', 'path': self.video_path, 'start': tl.start, 'end': end,
+             'fit': self.video_fit.get_active_name(), 'fps': int(self.fps_row.get_value())},
+            self._result)
+
+    # -- color page ----------------------------------------------------------------
+    SWATCHES = ['#000000', '#ffffff', '#ff3b30', '#ff9500', '#ffcc00', '#34c759', '#00c7be',
+                '#30b0ff', '#5856d6', '#af52de', '#ff2d55', '#8e8e93']
+
+    def _build_color_page(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        page.append(page_header('Solid Color', 'Fill the screen with one colour — '
+                                               'black makes a tidy "screen off".'))
+        grid = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=6,
+                           min_children_per_line=6, column_spacing=14, row_spacing=14,
+                           homogeneous=True)
+        self.swatch_buttons = []
+        provider = Gtk.CssProvider()
+        css = ''.join(f".sw{i} {{ background: {c}; }}" for i, c in enumerate(self.SWATCHES))
+        provider.load_from_string(css)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        for i, c in enumerate(self.SWATCHES):
+            b = Gtk.Button(halign=Gtk.Align.CENTER, tooltip_text=c)
+            b.add_css_class('swatch')
+            b.add_css_class(f'sw{i}')
+            b.connect('clicked', self._swatch, c)
+            grid.append(b)
+            self.swatch_buttons.append((c, b))
+        page.append(grid)
+
+        custom = Adw.PreferencesGroup()
+        row = Adw.ActionRow(title='Custom colour', subtitle='Pick any colour')
+        self.color_btn = Gtk.ColorDialogButton(dialog=Gtk.ColorDialog(with_alpha=False))
+        self.color_btn.set_valign(Gtk.Align.CENTER)
+        self.color_btn.connect('notify::rgba', self._custom_color)
+        row.add_suffix(self.color_btn)
+        custom.add(row)
+        page.append(custom)
+        return self._scroll_page(page)
+
+    def _swatch(self, btn, hexcolor):
+        rgba = Gdk.RGBA()
+        rgba.parse(hexcolor)
+        self._syncing = True
+        self.color_btn.set_rgba(rgba)
+        self._syncing = False
+        rgb = [round(rgba.red * 255), round(rgba.green * 255), round(rgba.blue * 255)]
+        ipc({'action': 'solid', 'color': rgb}, self._result)
+        self._mark_swatch(rgb)
+
+    def _custom_color(self, btn, _p):
+        if getattr(self, '_syncing', False):
+            return
+        c = btn.get_rgba()
+        rgb = [round(c.red * 255), round(c.green * 255), round(c.blue * 255)]
+        ipc({'action': 'solid', 'color': rgb}, self._result)
+        self._mark_swatch(rgb)
+
+    def _mark_swatch(self, rgb):
+        hexc = '#%02x%02x%02x' % tuple(rgb)
+        for c, b in self.swatch_buttons:
+            (b.add_css_class if c == hexc else b.remove_css_class)('swatch-selected')
+
+    # -- shared ---------------------------------------------------------------------
+    def _card_toggled(self, card, name):
+        if card.get_active():
+            self.stack.set_visible_child_name(name)
+
+    def _on_drop(self, target, value, x, y):
+        files = value.get_files() if value else []
+        images, video = [], None
+        for f in files:
+            p = f.get_path()
+            if not p:
+                continue
+            low = p.lower()
+            if low.endswith(IMAGE_EXT) and not low.endswith('.gif'):
+                images.append(p)
+            elif low.endswith(VIDEO_EXT):
+                video = p
+        if images:
+            self.add_images(images)
+        elif video:
+            self.set_video(video)
+        else:
+            self.toast("That file type isn't supported")
+            return False
+        return True
+
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=text, timeout=3))
+
+    def _result(self, r):
+        if r is None:
+            self.toast("The DeepCool LM service isn't running")
+            self._set_online(False)
+        elif r.get('status') != 'ok':
+            self.toast(r.get('message', 'Something went wrong'))
+        self._poll_status()
+
+    def _start_service(self, *_):
+        cmd = ['pkexec', 'systemctl', 'start', 'deepcool-lm.service']
+        if not shutil.which('pkexec'):
+            self.toast('Run: sudo systemctl start deepcool-lm')
+            return
+        run_async(lambda: subprocess.run(cmd, capture_output=True, timeout=120).returncode,
+                  lambda rc: self.toast('Service started' if rc == 0 else
+                                        "Couldn't start the service"))
+
+    def _set_online(self, online):
+        if online == self.online:
+            return
+        self.online = online
+        self.banner.set_revealed(not online)
+
+    def _poll_status(self):
+        ipc({'action': 'status'}, self._status_arrived)
+        return True
+
+    def _status_arrived(self, st):
+        if not st or st.get('status') != 'ok':
+            self._set_online(False)
+            self.title.set_subtitle('Service not running')
+            self.now_showing.set_markup('<span foreground="#ff6b6b">●</span>  Not connected')
+            return
+        self._set_online(True)
+        first = self._first_status
+        self._first_status = False
+        self.status = st
+        mode = st['mode']
+        names = {'monitor': 'System stats', 'slides': 'Images', 'video': 'Video',
+                 'solid': 'Solid colour'}
+        detail = names.get(mode, mode)
+        if mode == 'slides':
+            n = st['slides']['count']
+            detail = 'Slideshow' if n > 1 else 'Image'
+            detail += f" · {n} image{'s' if n != 1 else ''}" if n > 1 else ''
+        elif mode == 'video' and st.get('video'):
+            detail = f"Video · {os.path.basename(st['video']['path'])}"
+        self.title.set_subtitle(f"Showing {detail.lower() if mode != 'video' else detail}")
+        self.now_showing.set_markup(
+            f'<span foreground="#2ec27e">●</span>  <b>{GLib.markup_escape_text(detail)}</b>')
+        for name, card in self.cards.items():
+            card.badge.set_visible(name == mode)
+        if st.get('error') and st['error'] != getattr(self, '_last_error', None):
+            self.toast(st['error'])
+        self._last_error = st.get('error')
+
+        self._syncing = True
+        try:
+            if first:
+                self.cards[mode if mode in self.cards else 'monitor'].set_active(True)
+                self.layout_toggle.set_active_name(st['layout'])
+                self.editor_box.set_visible(st['layout'] == 'usage')
+                self.power_group.set_visible(st['layout'] == 'usage')
+                self.editor.set_widgets(st['widgets'])
+                self.extra_row.set_value(st['extra_watts'])
+                self.pmax_row.set_value(st['power_max'])
+                rgba = Gdk.RGBA()
+                rgba.parse('#%02x%02x%02x' % tuple(st['color']))
+                self.color_btn.set_rgba(rgba)
+                self._mark_swatch(st['color'])
+                self.interval_row.set_value(st['slides']['interval'])
+                self.fade_row.set_active(st['slides']['transition'] == 'fade')
+        finally:
+            self._syncing = False
+        if st.get('info'):
+            self.editor.set_info(st['info'], self.extra_row.get_value(), self.pmax_row.get_value())
+        self._update_actions()
+
+    def _update_actions(self):
+        mode = self.status.get('mode') if self.status else None
+        self.stats_action.set_visible_child_name('live' if mode == 'monitor' else 'button')
+        self.slides_action.set_visible_child_name('live' if mode == 'slides' else 'button')
+        live_video = mode == 'video' and not getattr(self, '_video_dirty', False)
+        self.video_action.set_visible_child_name('live' if live_video else 'button')
+
+    def _poll_preview(self):
+        if not self.is_visible() or not self.online:
+            return True
+
+        def got(r):
+            if r and r.get('status') == 'ok' and r.get('png'):
+                data = base64.b64decode(r['png'])
+                self.preview.set_paintable(Gdk.Texture.new_from_bytes(GLib.Bytes.new(data)))
+        ipc({'action': 'preview'}, got)
+        return True
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        settings = Gtk.Settings.get_default()
+        if settings:
+            settings.props.gtk_icon_theme_name = 'Adwaita'
+        # Running from a source checkout: find the bundled app icon.
+        here = os.path.dirname(os.path.realpath(__file__))
+        icons = os.path.join(here, 'data', 'icons')
+        if os.path.isdir(icons):
+            Gtk.IconTheme.get_for_display(Gdk.Display.get_default()).add_search_path(icons)
+        Gtk.Window.set_default_icon_name(APP_ID)
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        about = Gio.SimpleAction.new('about', None)
+        about.connect('activate', self._about)
+        self.add_action(about)
+        shortcuts = Gio.SimpleAction.new('shortcuts', None)
+        shortcuts.connect('activate', self._shortcuts)
+        self.add_action(shortcuts)
+        quit_action = Gio.SimpleAction.new('quit', None)
+        quit_action.connect('activate', lambda *_: self.quit())
+        self.add_action(quit_action)
+        self.set_accels_for_action('app.quit', ['<Control>q'])
+
+    def _about(self, *_):
+        dialog = Adw.AboutDialog(
+            application_name='DeepCool LM',
+            application_icon=APP_ID,
+            developer_name=AUTHOR,
+            version=APP_VERSION,
+            comments='Show live system stats, images, slideshows and video loops on '
+                     'Deepcool LM series AIO cooler displays.',
+            developers=[AUTHOR],
+            designers=[AUTHOR],
+            license_type=Gtk.License.MIT_X11,
+            copyright=f'© 2026 {AUTHOR}',
+        )
+        dialog.add_credit_section('Based on deepcool-lm by', [
+            'dlock https://github.com/daedlock/deepcool-lm'])
+        dialog.add_credit_section('Monitor improvements by', ['Karan Khirsariya'])
+        dialog.present(self.props.active_window)
+
+    def _shortcuts(self, *_):
+        rows = [('Move selected widget', 'Arrow keys'), ('Nudge by 1 pixel', 'Shift + Arrow keys'),
+                ('Remove selected widget', 'Delete'), ('Quit', 'Ctrl + Q')]
+        dialog = Adw.AlertDialog(heading='Keyboard Shortcuts')
+        box = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        box.add_css_class('boxed-list')
+        for title, keys in rows:
+            row = Adw.ActionRow(title=title)
+            lbl = Gtk.Label(label=keys)
+            lbl.add_css_class('dim-label')
+            row.add_suffix(lbl)
+            box.append(row)
+        dialog.set_extra_child(box)
+        dialog.add_response('close', 'Close')
+        dialog.present(self.props.active_window)
+
+    def do_activate(self):
+        win = self.props.active_window or Window(self)
+        win.present()
+        shot = os.environ.get('DEEPCOOL_LM_GUI_SCREENSHOT')
+        if shot:  # dev aid: DEEPCOOL_LM_GUI_SCREENSHOT=out.png[:page]
+            path, _, page = shot.partition(':')
+            GLib.timeout_add(600, lambda: (page and win.cards[page].set_active(True), False)[1])
+            GLib.timeout_add(3500, self._screenshot, win, path)
+
+    def _screenshot(self, win, path):
+        paintable = Gtk.WidgetPaintable.new(win)
+        w, h = win.get_width(), win.get_height()
+        snap_ = Gtk.Snapshot()
+        paintable.snapshot(snap_, w, h)
+        node = snap_.to_node()
+        texture = win.get_renderer().render_texture(node, None)
+        texture.save_to_png(path)
+        self.quit()
+        return False
+
+
+if __name__ == '__main__':
+    sys.exit(App().run(sys.argv[:1]))
