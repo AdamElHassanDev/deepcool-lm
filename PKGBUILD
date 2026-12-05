@@ -25,22 +25,19 @@ optdepends=(
 )
 backup=('etc/systemd/system/deepcool-lm.service')
 install=deepcool-lm.install
-# Desktop entry and icon live under data/ in the repository; copy them next to
-# the PKGBUILD (or adjust these paths) before running makepkg.
+# Build from a checkout of the repository: run `makepkg -si` next to this file.
 source=(
     "deepcool-lm"
     "deepcool-lm-gui"
     "deepcool-lm.service"
-    "io.github.adamelhassan.DeepCoolLM.desktop"
-    "io.github.adamelhassan.DeepCoolLM.svg"
 )
-sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+sha256sums=('SKIP' 'SKIP' 'SKIP')
 
 package() {
     local app=io.github.adamelhassan.DeepCoolLM
     install -Dm755 "${srcdir}/deepcool-lm" "${pkgdir}/usr/local/bin/deepcool-lm"
     install -Dm755 "${srcdir}/deepcool-lm-gui" "${pkgdir}/usr/local/bin/deepcool-lm-gui"
     install -Dm644 "${srcdir}/deepcool-lm.service" "${pkgdir}/etc/systemd/system/deepcool-lm.service"
-    install -Dm644 "${srcdir}/${app}.desktop" "${pkgdir}/usr/share/applications/${app}.desktop"
-    install -Dm644 "${srcdir}/${app}.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/${app}.svg"
+    install -Dm644 "${startdir}/data/${app}.desktop" "${pkgdir}/usr/share/applications/${app}.desktop"
+    install -Dm644 "${startdir}/data/icons/hicolor/scalable/apps/${app}.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/${app}.svg"
 }

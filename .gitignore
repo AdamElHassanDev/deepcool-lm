@@ -25,3 +25,7 @@ AUR_PUBLISHING_GUIDE.md
 *.webm
 video-loop/
 *.installed-backup-*
+
+# Promo video sources and renders (the final cut lives in docs/)
+brag-output/
+!docs/promo.mp4
