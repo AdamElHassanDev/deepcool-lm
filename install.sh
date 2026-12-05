@@ -1,144 +1,90 @@
 #!/bin/bash
+# Installs the deepcool-lm service, CLI and desktop app from this checkout.
+#   sudo ./install.sh        # interactive
+#   sudo ./install.sh -y     # accept defaults (enable + start the service)
 set -e
 
+APP_ID="io.github.adamelhassan.DeepCoolLM"
+ASSUME_YES=0
+[ "$1" = "-y" ] && ASSUME_YES=1
+
+ask() {  # ask "question" -> 0 for yes (default yes)
+    if [ "$ASSUME_YES" = 1 ]; then return 0; fi
+    read -p "$1 (Y/n) " -n 1 -r; echo
+    [[ ! $REPLY =~ ^[Nn]$ ]]
+}
+
 echo "=========================================="
-echo "  Deepcool LM Series LCD Driver Installer"
+echo "  DeepCool LM — installer"
 echo "=========================================="
 echo ""
 
-# Check if running as root
 if [ "$EUID" -ne 0 ]; then
-    echo "❌ Error: This script must be run as root"
-    echo "   Please run: sudo ./install.sh"
+    echo "❌ Please run as root: sudo ./install.sh"
     exit 1
 fi
 
-# Download files if not present (for curl | bash installation)
-REPO_URL="https://raw.githubusercontent.com/daedlock/deepcool-lm/main"
-TEMP_DIR=$(mktemp -d)
-
-download_file() {
-    local file=$1
-    if [ ! -f "$file" ]; then
-        echo "📥 Downloading $file..."
-        curl -fsSL "$REPO_URL/$file" -o "$TEMP_DIR/$file"
-        FILE_SOURCE="$TEMP_DIR"
-    else
-        FILE_SOURCE="."
-    fi
-}
-
-# Check if we need to download files
-if [ ! -f "deepcool-lm" ] || [ ! -f "deepcool-lm.service" ]; then
-    echo "📥 Downloading driver files from GitHub..."
-    download_file "deepcool-lm"
-    download_file "deepcool-lm.service"
-else
-    FILE_SOURCE="."
-fi
-
-# Check for lm_sensors
-echo "🔍 Checking for lm_sensors..."
-if ! systemctl is-enabled --quiet lm_sensors.service 2>/dev/null; then
-    echo "⚠️  Warning: lm_sensors service not found or not enabled"
-    echo "   Temperature monitoring requires lm_sensors"
-    echo ""
-    echo "   To install and configure lm_sensors:"
-    echo "   - Arch: sudo pacman -S lm_sensors && sudo sensors-detect"
-    echo "   - Ubuntu: sudo apt install lm-sensors && sudo sensors-detect"
-    echo ""
-    read -p "   Continue anyway? (y/N) " -n 1 -r
-    echo
-    if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+cd "$(dirname "$(readlink -f "$0")")"
+for f in deepcool-lm deepcool-lm-gui deepcool-lm.service "data/$APP_ID.desktop"; do
+    if [ ! -f "$f" ]; then
+        echo "❌ $f not found — run this from a clone of the repository."
         exit 1
     fi
-else
-    echo "✓ lm_sensors service found"
+done
+
+# Dependency hints (not fatal)
+missing=()
+python3 -c "import usb, psutil, PIL" 2>/dev/null || missing+=("python: pyusb psutil pillow")
+python3 -c "import gi; gi.require_version('Gtk','4.0'); gi.require_version('Adw','1')" 2>/dev/null \
+    || missing+=("desktop app: PyGObject + GTK 4 + libadwaita")
+command -v ffmpeg >/dev/null || missing+=("video playback: ffmpeg")
+if [ ${#missing[@]} -gt 0 ]; then
+    echo "⚠️  Missing dependencies:"
+    printf '     - %s\n' "${missing[@]}"
+    echo "   Fedora: sudo dnf install python3-pyusb python3-psutil python3-pillow python3-gobject gtk4 libadwaita ffmpeg"
+    echo "   Arch:   sudo pacman -S python-pyusb python-psutil python-pillow python-gobject gtk4 libadwaita ffmpeg"
+    echo "   Debian/Ubuntu: sudo apt install python3-usb python3-psutil python3-pil python3-gi gir1.2-adw-1 ffmpeg"
+    echo ""
 fi
 
-# Check if device is connected
-echo "🔍 Checking for Deepcool LM series device..."
-if ! lsusb | grep -q "3633:0026"; then
-    echo "⚠️  Warning: Deepcool LM series device not detected (VID:PID 3633:0026)"
-    echo "   Make sure your LM series cooler is plugged in (tested: LM360)"
-    read -p "   Continue anyway? (y/N) " -n 1 -r
-    echo
-    if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-        exit 1
+if ! lsusb 2>/dev/null | grep -q "3633:0026"; then
+    echo "⚠️  No Deepcool LM display detected (USB 3633:0026). Installing anyway."
+fi
+
+# Older standalone video-loop services fight over the display.
+for svc in lm360.service deepcool-lm-video-loop.service; do
+    if systemctl is-enabled --quiet "$svc" 2>/dev/null || systemctl is-active --quiet "$svc" 2>/dev/null; then
+        echo "🛑 Disabling conflicting $svc"
+        systemctl disable --now "$svc" 2>/dev/null || true
     fi
-else
-    echo "✓ Deepcool LM series device detected"
-fi
+done
 
-# Stop old service if running
-if systemctl is-active --quiet lm360.service 2>/dev/null; then
-    echo "🛑 Stopping old lm360 service..."
-    systemctl stop lm360.service
-    systemctl disable lm360.service 2>/dev/null || true
-fi
+systemctl stop deepcool-lm.service 2>/dev/null || true
 
-# Stop new service if running
-if systemctl is-active --quiet deepcool-lm.service 2>/dev/null; then
-    echo "🛑 Stopping existing service..."
-    systemctl stop deepcool-lm.service
-fi
-
-# Install CLI tool
-echo "📦 Installing deepcool-lm CLI tool..."
-cp "$FILE_SOURCE/deepcool-lm" /usr/local/bin/deepcool-lm
-chmod +x /usr/local/bin/deepcool-lm
-echo "✓ Installed to /usr/local/bin/deepcool-lm"
-
-# Install systemd service
-echo "📦 Installing systemd service..."
-cp "$FILE_SOURCE/deepcool-lm.service" /etc/systemd/system/deepcool-lm.service
+echo "📦 Installing files..."
+install -Dm755 deepcool-lm /usr/local/bin/deepcool-lm
+install -Dm755 deepcool-lm-gui /usr/local/bin/deepcool-lm-gui
+install -Dm644 deepcool-lm.service /etc/systemd/system/deepcool-lm.service
+install -Dm644 "data/$APP_ID.desktop" "/usr/local/share/applications/$APP_ID.desktop"
+install -Dm644 "data/icons/hicolor/scalable/apps/$APP_ID.svg" \
+    "/usr/local/share/icons/hicolor/scalable/apps/$APP_ID.svg"
+command -v update-desktop-database >/dev/null && update-desktop-database -q /usr/local/share/applications || true
+command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t /usr/local/share/icons/hicolor || true
 systemctl daemon-reload
-echo "✓ Service installed"
+echo "✓ Installed service, CLI (deepcool-lm) and app (DeepCool LM)"
 
-# Ask to enable and start service
-echo ""
-read -p "Enable service to start on boot? (Y/n) " -n 1 -r
-echo
-if [[ ! $REPLY =~ ^[Nn]$ ]]; then
+if ask "Enable the service at boot?"; then
     systemctl enable deepcool-lm.service
-    echo "✓ Service enabled for startup"
 fi
-
-echo ""
-read -p "Start service now? (Y/n) " -n 1 -r
-echo
-if [[ ! $REPLY =~ ^[Nn]$ ]]; then
-    systemctl start deepcool-lm.service
+if ask "Start the service now?"; then
+    systemctl restart deepcool-lm.service
     sleep 1
     if systemctl is-active --quiet deepcool-lm.service; then
-        echo "✓ Service started successfully"
+        echo "✓ Service running"
     else
-        echo "❌ Service failed to start. Check logs with: journalctl -u deepcool-lm -n 50"
+        echo "❌ Service failed to start — see: journalctl -u deepcool-lm -n 50"
     fi
 fi
 
 echo ""
-echo "=========================================="
-echo "  Installation Complete!"
-echo "=========================================="
-echo ""
-echo "Usage:"
-echo "  Start service:     sudo systemctl start deepcool-lm"
-echo "  Stop service:      sudo systemctl stop deepcool-lm"
-echo "  Service status:    sudo systemctl status deepcool-lm"
-echo "  View logs:         sudo journalctl -u deepcool-lm -f"
-echo ""
-echo "CLI Commands:"
-echo "  System monitor:    sudo deepcool-lm monitor"
-echo "  Display image:     sudo deepcool-lm image /path/to/image.jpg"
-echo "  Display color:     sudo deepcool-lm solid --color 255 0 0"
-echo "  Brightness up:     sudo deepcool-lm brightness up"
-echo "  Brightness down:   sudo deepcool-lm brightness down"
-echo ""
-echo "Run 'deepcool-lm --help' for more options"
-echo ""
-
-# Cleanup temp directory if we downloaded files
-if [ "$FILE_SOURCE" = "$TEMP_DIR" ]; then
-    rm -rf "$TEMP_DIR"
-fi
+echo "Done! Open \"DeepCool LM\" from your app menu, or run: deepcool-lm-gui"

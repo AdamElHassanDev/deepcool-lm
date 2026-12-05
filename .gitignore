@@ -18,3 +18,10 @@ src/
 # Development/local files
 test_aur_package.sh
 AUR_PUBLISHING_GUIDE.md
+
+# Local media and one-off experiments
+*.mp4
+*.mkv
+*.webm
+video-loop/
+*.installed-backup-*

@@ -30,6 +30,8 @@ post_install() {
     echo "    Run: sudo sensors-detect"
     echo "    Then: sudo systemctl enable --now lm_sensors"
     echo ""
+    echo "==> Open \"DeepCool LM\" from your app menu to choose what the display shows."
+    echo ""
     echo "==> CLI usage:"
     echo "    sudo deepcool-lm monitor           # Start system monitoring"
     echo "    sudo deepcool-lm image <file>      # Display custom image"

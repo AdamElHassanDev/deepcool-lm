@@ -1,315 +1,131 @@
-# Deepcool LM Series LCD Driver for Linux
+# DeepCool LM for Linux
 
-A comprehensive Linux driver for Deepcool LM series AIO coolers with LCD displays (320x240). Features a polished system monitoring interface with real-time CPU/GPU temperature display, CPU usage tracking, and custom image support.
+A Linux service, CLI and desktop app for **Deepcool LM series AIO coolers** with a 320×240 display. Show live system stats on a layout you design yourself, a photo or slideshow, a trimmed video loop or a solid colour, and switch between them from a desktop app.
 
-![LM360 Display](https://img.shields.io/badge/Resolution-320x240-blue) ![License](https://img.shields.io/badge/License-MIT-green)
+![DeepCool LM desktop app](docs/app-stats.png)
 
-![Deepcool LM360 Display Preview](lm360.png)
-
-## Improved monitor metrics
-
-![Deepcool LM360 Display Preview](lm360-improved-monitors.png)
-
-This new version includes:
-- additional CPU core line on the top denoting each physical core as color coded suare based on it's usage
-- Added CPU temp support for AMD cpus
-- Added GPU VRAM, Temp and util metrics precise for NVIDIA GPUs
-- Redesigned whole layout to feel more symmetric and accomodate more metrics efficiently without cluttering with just more text.
-
-> **Note**: This driver is designed for Deepcool LM series coolers. Currently tested and confirmed working on **LM360** only. Other LM series models (LM240, LM280, etc.) may work but have not been tested. Contributions and testing reports are welcome!
+> Tested on the **LM360**. Other LM models with USB ID `3633:0026` (LM240, LM280, …) should work but are untested. Reports are welcome!
 
 ## Features
 
-- 🎨 **Polished System Monitor** - Beautiful dual-panel interface with CPU and GPU stats
-- 🌡️ **Temperature Monitoring** - Real-time CPU and GPU temperature display with color gradients
-- 📊 **Usage Tracking** - CPU usage percentage with animated progress bars
-- ⚡ **CPU Frequency** - Current CPU frequency display
-- 🖼️ **Custom Images** - Display any image on the LCD (auto-resized to 320x240)
-- 🔆 **Brightness Control** - Adjust display brightness
-- 🔄 **Persistent State** - Service maintains display mode (monitor/image/color)
-- 🎯 **Clean UI** - Modern design with rounded borders, icons, and smooth progress bars
-- 🔌 **IPC Communication** - CLI communicates with running service without conflicts
+- **Custom stats dashboard.** Drag widgets around a live preview and drag their corners to resize them. Widgets include CPU and GPU load, memory, VRAM, power, CPU/GPU temperature and a clock, each shown as a glowing ring gauge or a card. Changes go to the cooler instantly.
+- **Classic layout.** The Windows-style DeepCool temperature screen is still one click away.
+- **Images and slideshows.** Pick one picture or many, set the seconds per image and crossfade between them. Choose *Fill* to crop or *Fit* to letterbox.
+- **Video loops.** Choose any clip, then drag the yellow handles on the filmstrip to trim it to the exact part you want looped. Short loops play seamlessly from memory.
+- **Solid colour.** Black makes a tidy "screen off".
+- **Live mirror.** The app shows exactly what the cooler is displaying right now.
+- **Remembers everything.** The service restores your last mode, layout and images after a reboot.
+- **Hardware support.** AMD and Intel CPUs, plus AMD (sysfs) and NVIDIA (NVML / nvidia-smi) GPUs.
 
-## Display Preview
-
-The monitor interface features:
-- **CPU Section** (Top): Temperature, usage %, frequency, and usage progress bar
-- **GPU Section** (Bottom): Temperature with visual temperature gradient
-- **Color-coded Temps**: Cool blue (< 40°C) → Green (< 60°C) → Yellow (< 75°C) → Orange (< 85°C) → Red (85°C+)
-- **Rounded Containers**: Modern card-based layout with 8px rounded corners
-- **Icons**: Visual indicators (⚙ for CPU, ▣ for GPU)
+| Images & slideshows | Trimmed video loops |
+| --- | --- |
+| ![Images](docs/app-images.png) | ![Video](docs/app-video.png) |
 
 ## Installation
 
-### Arch Linux (AUR)
-
 ```bash
-yay -S deepcool-lm
+git clone https://github.com/adamelhassan/deepcool-lm.git
+cd deepcool-lm
+sudo ./install.sh        # or: sudo ./install.sh -y  to accept the defaults
 ```
 
-The service will automatically start if your device is connected!
+This installs the background service (`deepcool-lm.service`), the `deepcool-lm` CLI and the **DeepCool LM** app in your application menu.
 
-### Other Distributions
+### Dependencies
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/daedlock/deepcool-lm/main/install.sh | sudo bash
+# Fedora
+sudo dnf install lm_sensors python3-pyusb python3-psutil python3-pillow \
+                 python3-gobject gtk4 libadwaita ffmpeg
+
+# Arch Linux
+sudo pacman -S lm_sensors python-pyusb python-psutil python-pillow \
+               python-gobject python-cairo gtk4 libadwaita ffmpeg
+
+# Ubuntu / Debian (libadwaita 1.7+ required for the app)
+sudo apt install lm-sensors python3-usb python3-psutil python3-pil \
+                 python3-gi python3-gi-cairo gir1.2-adw-1 ffmpeg
 ```
 
-Or download and run manually:
-```bash
-curl -O https://raw.githubusercontent.com/daedlock/deepcool-lm/main/install.sh
-chmod +x install.sh
-sudo ./install.sh
-```
+Optional extras:
+- **Montserrat font:** used for the dashboard's numerals; falls back to DejaVu Sans.
+- **`nvidia-ml-py`:** cheaper NVIDIA readings.
 
-## Post-Installation Setup
-
-### Configure Temperature Sensors
-
-The driver requires `lm_sensors` for temperature monitoring:
+To set up the temperature sensors:
 
 ```bash
-sudo sensors-detect  # Answer YES to save configuration
+sudo sensors-detect     # answer YES to save the configuration
 sudo systemctl enable --now lm_sensors
 ```
 
-### Install Dependencies (Non-AUR)
+## Using the app
 
-If installing via `install.sh`, ensure these are installed first:
+Open **DeepCool LM** from your app menu (or run `deepcool-lm-gui`). The app runs as your normal user and talks to the root service over a local socket.
+
+- **Stats:** edit the dashboard.
+  - *Add Widget* adds a new widget.
+  - Drag a widget to move it, or drag a corner to resize it.
+  - Arrow keys nudge the selected widget; Delete removes it.
+  - The *Power Estimate* settings add an allowance for the rest of the PC.
+- **Images:** add pictures, set the timing, then press *Show on Cooler*.
+- **Video:** choose a clip, trim it with the handles, then press *Play on Cooler*.
+- **Color:** click a swatch, or pick a custom colour.
+- **Drag and drop:** drop an image or video file anywhere on the window.
+
+> **About power readings:** Linux can measure CPU package power (RAPL) and GPU board power, but nothing measures the whole PC. Without a smart PSU, the dashboard shows CPU + GPU, plus an optional allowance you set for drives, fans and the motherboard.
+
+## CLI
+
+The CLI talks to the running service, so these commands never fight over the display:
 
 ```bash
-# Arch Linux
-sudo pacman -S lm_sensors python-pyusb python-psutil python-pillow
-
-# Ubuntu/Debian
-sudo apt install lm-sensors python3-usb python3-psutil python3-pil
-
-# Fedora
-sudo dnf install lm_sensors python3-pyusb python3-psutil python3-pillow
+deepcool-lm monitor                      # switch back to the stats dashboard
+deepcool-lm image ~/Pictures/photo.jpg   # show an image
+deepcool-lm solid --color 0 0 0          # solid colour
+deepcool-lm brightness up                # or: down
 ```
 
-## Usage
+Running `sudo deepcool-lm monitor --layout classic` *without* the service starts it in the foreground. A layout saved from the app takes precedence over `--layout`.
 
-### Systemd Service (Recommended)
-
-The service runs the system monitor automatically in the background:
+## Service
 
 ```bash
-# Start the service
-sudo systemctl start deepcool-lm
-
-# Enable on boot
-sudo systemctl enable deepcool-lm
-
-# Check status
 sudo systemctl status deepcool-lm
-
-# View logs
 sudo journalctl -u deepcool-lm -f
-
-# Stop the service
-sudo systemctl stop deepcool-lm
+sudo systemctl restart deepcool-lm
 ```
 
-### CLI Commands
+Saved state lives in `/var/lib/deepcool-lm`. Videos are decoded by `ffmpeg` running as the user who chose the video, never as root.
 
-The `deepcool-lm` command provides various functions. When the service is running, commands communicate via IPC without conflicts:
-
-#### System Monitor
-```bash
-# Start monitoring (when service is not running)
-sudo deepcool-lm monitor
-
-# Switch back to monitoring mode (when service is running)
-sudo deepcool-lm monitor
-```
-
-#### Display Custom Image
-```bash
-# Display any image (will be resized to 320x240)
-# Image persists until you switch modes
-sudo deepcool-lm image /path/to/photo.jpg
-sudo deepcool-lm image ~/wallpaper.png
-```
-
-#### Display Solid Color
-```bash
-# Black screen
-sudo deepcool-lm solid --color 0 0 0
-
-# Red screen
-sudo deepcool-lm solid --color 255 0 0
-
-# Custom RGB color
-sudo deepcool-lm solid --color 100 150 200
-```
-
-#### Brightness Control
-```bash
-# Increase brightness
-sudo deepcool-lm brightness up
-
-# Decrease brightness
-sudo deepcool-lm brightness down
-```
-
-#### Show Help
-```bash
-deepcool-lm --help
-```
-
-### Usage Examples
-
-**Typical workflow:**
-```bash
-# Service is running showing CPU/GPU monitoring
-
-# Display a custom image
-sudo deepcool-lm image ~/my-image.jpg
-# Image stays on screen
-
-# Switch back to monitoring
-sudo deepcool-lm monitor
-# Back to CPU/GPU stats
-
-# Adjust brightness while monitoring
-sudo deepcool-lm brightness up
-```
-
-## Uninstallation
+## Uninstall
 
 ```bash
 sudo ./uninstall.sh
 ```
 
-This will:
-- Stop and disable the systemd service
-- Remove the service file
-- Remove the CLI tool
-- Clean up socket files
+## Technical details
 
-## Technical Details
+| | |
+| --- | --- |
+| USB ID | `3633:0026`, bulk endpoint `0x01` (OUT) |
+| Display | 320×240, RGB565 little-endian (153,600 bytes per frame) |
+| Frame header | `aa 08 00 00 01 00 58 02 00 2c 01 bc 11` |
+| IPC socket | `/var/run/deepcool-lm.sock`, one JSON request per connection |
+| IPC actions | `status`, `preview`, `monitor`, `layout`, `image`, `slides`, `slide_options`, `video`, `solid`, `brightness_up`, `brightness_down` |
 
-### Compatibility
-- **Tested Models**: Deepcool LM360
-- **Likely Compatible**: Other LM series models (LM240, LM280, etc.) with USB VID:PID `3633:0026`
-- **Status**: Untested on other LM series models - please report compatibility!
+### Troubleshooting
 
-### Device Information
-- **Vendor ID**: `0x3633`
-- **Product ID**: `0x0026`
-- **Display**: 320x240 RGB565
-- **Protocol**: USB Bulk Transfer
-- **Endpoint**: `0x01` (OUT)
-
-### Frame Format
-- **Header**: 13 bytes (`aa 08 00 00 01 00 58 02 00 2c 01 bc 11`)
-- **Framebuffer**: 153,600 bytes (320 × 240 × 2)
-- **Pixel Format**: RGB565 little-endian
-
-### IPC Communication
-- **Socket**: `/var/run/deepcool-lm.sock`
-- **Protocol**: Unix domain socket with JSON commands
-- **Supported actions**: monitor, image, solid, brightness_up, brightness_down
-
-### Temperature Sources
-- **CPU**: `coretemp` sensor (first core)
-- **GPU**: `nvme` sensor (if available)
-
-The driver uses `psutil.sensors_temperatures()` to read system temperatures. You can check available sensors with:
-
-```bash
-sensors
-```
-
-## Troubleshooting
-
-### Device Not Found
-```bash
-# Check if device is detected
-lsusb | grep 3633
-
-# Should show: Bus XXX Device XXX: ID 3633:0026
-```
-
-### Permission Denied
-Make sure you're running with `sudo`:
-```bash
-sudo deepcool-lm monitor
-```
-
-### Service Won't Start
-Check logs for errors:
-```bash
-sudo journalctl -u deepcool-lm -n 50
-```
-
-### Screen Goes Black When CLI Stops
-This is expected behavior when running CLI directly. Use the systemd service for persistent display:
-```bash
-sudo systemctl start deepcool-lm
-sudo systemctl enable deepcool-lm  # Start on boot
-```
-
-### Missing Temperature Sensors
-If temps show as 0°C, check available sensors:
-```bash
-sensors
-```
-
-You may need to load kernel modules:
-```bash
-sudo modprobe coretemp  # For Intel CPUs
-```
-
-## Development
-
-### Project Structure
-```
-coolmaster-driver/
-├── deepcool-lm              # Main CLI tool (standalone executable)
-├── deepcool-lm.service      # Systemd service file
-├── install.sh               # Installation script
-├── uninstall.sh             # Uninstallation script
-├── PKGBUILD                 # Arch Linux package build
-├── deepcool-lm-driver.install # AUR install hooks
-└── README.md                # This file
-```
-
-### Building Custom Layouts
-
-The `render_monitor_display()` function in `deepcool-lm` can be customized to create different layouts. Key functions:
-
-- `draw_rounded_rect()` - Draw rounded rectangles
-- `get_temp_color()` - Get color based on temperature
-- `rgb_to_framebuffer()` - Convert PIL image to RGB565
-
-Example of adding a custom element:
-```python
-# In render_monitor_display()
-draw.text((160, 120), "Custom Text", fill=(255, 255, 255), font=fonts['small'])
-```
+- **Device not found:** run `lsusb | grep 3633`.
+- **Temperatures read 0 °C:** run `sensors`. Intel CPUs may need `sudo modprobe coretemp`.
+- **The app says the service isn't running:** press *Start Service* in the app, or run `sudo systemctl start deepcool-lm`.
+- **Another tool keeps taking over the screen:** disable it. The installer disables the old `lm360` and `deepcool-lm-video-loop` services automatically.
 
 ## Credits
 
-This driver was developed through reverse engineering the USB protocol used by the official Windows software.
+**Built by Adam El-Hassan.**
+
+This project began as a fork of [**deepcool-lm**](https://github.com/daedlock/deepcool-lm) by **dlock**, who reverse-engineered the LM display's USB protocol and wrote the original driver. Thanks also to **Karan Khirsariya** for the cross-platform sensor support and redesigned monitor metrics. Their commits are preserved in this repository's history.
 
 ## License
 
-MIT License - Feel free to use and modify
-
-## Contributing
-
-Contributions are welcome! Please feel free to submit pull requests or open issues for bugs and feature requests.
-
-## Changelog
-
-### v1.0.0
-- Initial release
-- System monitoring with CPU/GPU temperature
-- Custom image display with persistent state
-- Solid color display
-- Brightness control
-- IPC communication for conflict-free CLI usage
-- Systemd service integration
-- Polished UI with rounded borders and progress bars
+MIT, following the original project.

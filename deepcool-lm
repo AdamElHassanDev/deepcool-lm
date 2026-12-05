@@ -1606,6 +1606,8 @@ class _Canvas:
         x0, y0, x1, y1 = s(bx), s(by), s(bx + bw), s(by + bh)
         self.d.rounded_rectangle([x0, y0, x1, y1], radius=s(min(12, bh / 4)), fill=self.CARD,
                                  outline=self.BORDER, width=max(1, s(1)))
+        # Cards are opaque: block the glow of anything drawn underneath.
+        self.g.rounded_rectangle([x0, y0, x1, y1], radius=s(min(12, bh / 4)), fill=(0, 0, 0))
         pad = s(max(6, 12 * min(k, bw / 148)))
         self.text(x0 + pad, y0 + s(11 * k), v['label'], self.font('txt', 10 * k), self.MUTED)
         right = v.get('right') if 'right' in v else None
@@ -1651,20 +1653,21 @@ class _Canvas:
                 self.img.paste(bar, (int(bx0), by0), mask)
                 self.glow.paste(bar, (int(bx0), by0), mask)
 
-    def finish(self):
+    def finish(self, out_scale=1):
         from PIL import ImageFilter, ImageChops
         glow = self.glow.filter(ImageFilter.GaussianBlur(self.s(5)))
         glow = Image.eval(glow, lambda v: v * 0.55)
         img = ImageChops.add(self.img, glow)
-        if self.ss == 1:
+        if self.ss == out_scale:
             return img
-        return img.resize((WIDTH, HEIGHT), Image.Resampling.LANCZOS)
+        return img.resize((WIDTH * out_scale, HEIGHT * out_scale), Image.Resampling.LANCZOS)
 
 
 def render_usage_image(info, fonts=None, extra_watts=0.0, power_max=750.0,
-                       widgets=None, ss=3):
-    """Render the widget dashboard. Drawn at `ss`x and downsampled so arcs and
-    text are anti-aliased (the app's editor uses ss=1 while dragging)."""
+                       widgets=None, ss=3, out_scale=1):
+    """Render the widget dashboard. Drawn at `ss`x and downsampled to
+    `out_scale`x so arcs and text are anti-aliased (the desktop app's layout
+    editor asks for a 2x image)."""
     widgets = validate_widgets(widgets) or DEFAULT_WIDGETS
     c = _Canvas(ss)
     for w in widgets:
@@ -1674,7 +1677,7 @@ def render_usage_image(info, fonts=None, extra_watts=0.0, power_max=750.0,
             c.ring(box, v)
         else:
             c.card(box, v)
-    return c.finish()
+    return c.finish(out_scale)
 
 
 def render_monitor_display(info, fonts, layout='classic', **kw):

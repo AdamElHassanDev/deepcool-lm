@@ -1,11 +1,13 @@
 [Unit]
-Description=Deepcool LM360 LCD Display Driver
+Description=DeepCool LM cooler display service
 After=systemd-udev-settle.service lm_sensors.service
 Wants=lm_sensors.service
 
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/deepcool-lm monitor --interval 2
+# Remembers the last mode, layout and images between restarts
+StateDirectory=deepcool-lm
 Restart=always
 RestartSec=10
 StandardOutput=journal

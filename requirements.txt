@@ -13,6 +13,15 @@ psutil        # CPU/GPU temperatures, CPU usage and per-core / frequency data
 pyusb         # USB communication with the LM series display (module: usb)
 Pillow        # Framebuffer rendering (module: PIL)
 
+# --- Desktop app (deepcool-lm-gui) ---
+# Usually installed from the distro rather than pip, together with GTK 4,
+# libadwaita and ffmpeg (video playback):
+#   Fedora: python3-gobject gtk4 libadwaita ffmpeg
+#   Arch:   python-gobject python-cairo gtk4 libadwaita ffmpeg
+#   Debian/Ubuntu: python3-gi python3-gi-cairo gir1.2-adw-1 ffmpeg
+PyGObject
+pycairo
+
 # --- Optional ---
 # nvidia-ml-py provides NVML bindings (module: pynvml) for low-overhead NVIDIA
 # GPU temp/utilisation/VRAM. Without it, deepcool-lm falls back to spawning

@@ -57,6 +57,16 @@ if [ -f /usr/local/bin/deepcool-lm ]; then
     echo "✓ CLI tool removed"
 fi
 
+# Remove desktop app
+APP_ID="io.github.adamelhassan.DeepCoolLM"
+rm -f /usr/local/bin/deepcool-lm-gui \
+      "/usr/local/share/applications/$APP_ID.desktop" \
+      "/usr/local/share/icons/hicolor/scalable/apps/$APP_ID.svg"
+command -v update-desktop-database >/dev/null && update-desktop-database -q /usr/local/share/applications || true
+
+# Remove saved display state (last layout, images)
+rm -rf /var/lib/deepcool-lm
+
 # Remove socket files
 rm -f /var/run/lm360.sock /var/run/deepcool-lm.sock 2>/dev/null || true
 
