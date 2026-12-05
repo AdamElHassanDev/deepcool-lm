@@ -12,9 +12,9 @@ Live stats on a dashboard you design, photos, slideshows and trimmed video loops
 ![Python 3](https://img.shields.io/badge/python-3-3776AB)
 ![GTK4 + libadwaita](https://img.shields.io/badge/GTK4-libadwaita-4A86CF)
 
-<a href="docs/promo.mp4"><img src="docs/promo.jpg" width="720" alt="Watch the 20-second demo video"></a>
+<img src="docs/promo.gif" width="720" alt="20-second demo of DeepCool LM">
 
-<sub>▶ Click the image to watch the 20-second demo.</sub>
+<sub>🔊 <a href="https://github.com/AdamElHassanDev/deepcool-lm/raw/main/docs/promo.mp4">Download the demo with sound (MP4)</a></sub>
 
 </div>
 
